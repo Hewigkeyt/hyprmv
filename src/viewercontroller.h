@@ -9,6 +9,7 @@
 class ViewerController final : public QObject
 {
     Q_OBJECT
+    Q_PROPERTY(bool saving READ saving NOTIFY savingChanged)
     Q_PROPERTY(QStringList files READ files NOTIFY filesChanged)
     Q_PROPERTY(int currentIndex READ currentIndex NOTIFY currentChanged)
     Q_PROPERTY(QString currentPath READ currentPath NOTIFY currentChanged)
@@ -35,6 +36,7 @@ class ViewerController final : public QObject
     Q_PROPERTY(QStringList iconThemes READ iconThemes CONSTANT)
 
 public:
+    bool saving() const { return m_saving; }
     explicit ViewerController(QObject *parent = nullptr);
 
     QStringList files() const { return m_files; }
@@ -80,6 +82,8 @@ public:
     Q_INVOKABLE bool crop(int x, int y, int width, int height);
     Q_INVOKABLE bool resizeImage(int width, int height);
     Q_INVOKABLE bool adjust(int brightness, int contrast, int saturation);
+    Q_INVOKABLE QString colorPreview(int brightness, int contrast, int saturation);
+    QImage colorPreviewImage(const QString &id) const;
     Q_INVOKABLE void undo();
     Q_INVOKABLE void redo();
     Q_INVOKABLE void discardEdits();
@@ -94,6 +98,8 @@ public:
     Q_INVOKABLE void returnToBrowse();
 
 signals:
+    void savingChanged();
+    void saveFinished(bool success);
     void filesChanged();
     void currentChanged();
     void transformChanged();
@@ -109,9 +115,11 @@ private:
     void loadDirectory(const QString &path, const QString &preferred = {});
     void resetTransform();
     bool ensureWorkingImage();
-    void pushEdit(const QImage &image);
-    void updatePreview();
+    bool pushEdit(const QImage &image);
+    bool writePreview(const QImage &image);
+    void notifyEditChanged();
     bool writeImage(const QString &destination, bool atomicReplace);
+    bool m_saving = false;
 
     QStringList m_files;
     quint64 m_directoryRequest = 0;
@@ -121,6 +129,10 @@ private:
     int m_rotation = 0;
     bool m_mirrored = false;
     QImage m_workingImage;
+    QImage m_colorPreviewBase;
+    QImage m_colorPreview;
+    quint64 m_colorPreviewRevision = 0;
+    qint64 m_colorPreviewKey = 0;
     qint64 m_originalImageKey = 0;
     QVector<QImage> m_undo;
     QVector<QImage> m_redo;

@@ -400,23 +400,38 @@ bool ViewerController::ensureWorkingImage()
     return true;
 }
 
-void ViewerController::pushEdit(const QImage &image)
+bool ViewerController::pushEdit(const QImage &image)
 {
-    if (!ensureWorkingImage() || image.isNull()) return;
+    if (!writePreview(image)) return false;
     m_undo.append(m_workingImage);
     if (m_undo.size() > 12) m_undo.removeFirst();
     m_redo.clear();
     m_workingImage = image;
     m_dirty = true;
-    updatePreview();
+    notifyEditChanged();
+    return true;
 }
 
-void ViewerController::updatePreview()
+bool ViewerController::writePreview(const QImage &image)
 {
+    if (image.isNull()) {
+        emit error(QStringLiteral("Could not allocate the edited image."));
+        return false;
+    }
     const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-    QDir().mkpath(cache);
-    m_previewPath = cache + QStringLiteral("/edit-preview-%1.png").arg(QCoreApplication::applicationPid());
-    m_workingImage.save(m_previewPath, "PNG");
+    const QString path = cache + QStringLiteral("/edit-preview-%1.png").arg(QCoreApplication::applicationPid());
+    QSaveFile preview(path);
+    if (cache.isEmpty() || !QDir().mkpath(cache) || !preview.open(QIODevice::WriteOnly)
+        || !image.save(&preview, "PNG") || !preview.commit()) {
+        emit error(QStringLiteral("Could not write the edit preview. The current edit was left intact."));
+        return false;
+    }
+    m_previewPath = path;
+    return true;
+}
+
+void ViewerController::notifyEditChanged()
+{
     ++m_previewRevision;
     emit editStateChanged();
     emit currentChanged();
@@ -428,24 +443,25 @@ bool ViewerController::crop(int x, int y, int width, int height)
     const QRect requested(x, y, width, height);
     const QRect valid = requested.intersected(m_workingImage.rect());
     if (valid.width() < 1 || valid.height() < 1) { emit error(QStringLiteral("Crop area is outside the image")); return false; }
-    pushEdit(m_workingImage.copy(valid));
-    return true;
+    return pushEdit(m_workingImage.copy(valid));
 }
 
 bool ViewerController::resizeImage(int width, int height)
 {
-    if (!ensureWorkingImage() || width < 1 || height < 1 || width > 50000 || height > 50000) {
-        emit error(QStringLiteral("Invalid output dimensions"));
+    constexpr qint64 maxPixels = 64'000'000;
+    if (width < 1 || height < 1 || width > 50000 || height > 50000
+        || qint64(width) * height > maxPixels) {
+        emit error(QStringLiteral("Resize requires positive dimensions and an output of at most 64 megapixels."));
         return false;
     }
-    pushEdit(m_workingImage.scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
-    return true;
+    if (!ensureWorkingImage()) return false;
+    return pushEdit(m_workingImage.scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
 }
 
-bool ViewerController::adjust(int brightness, int contrast, int saturation)
+static QImage adjustedImage(const QImage &image, int brightness, int contrast, int saturation)
 {
-    if (!ensureWorkingImage()) return false;
-    QImage output = m_workingImage.convertToFormat(QImage::Format_ARGB32);
+    QImage output = image.convertToFormat(QImage::Format_ARGB32);
+    if (output.isNull()) return {};
     const double contrastFactor = qBound(0.0, (100.0 + contrast) / 100.0, 2.0);
     const double saturationFactor = qBound(0.0, (100.0 + saturation) / 100.0, 2.0);
     const int brightnessOffset = qBound(-100, brightness, 100) * 255 / 100;
@@ -463,27 +479,51 @@ bool ViewerController::adjust(int brightness, int contrast, int saturation)
             line[x] = qRgba(r, g, b, color.alpha());
         }
     }
-    pushEdit(output);
-    return true;
+    return output;
+}
+
+QString ViewerController::colorPreview(int brightness, int contrast, int saturation)
+{
+    if (!ensureWorkingImage()) return {};
+    if (m_colorPreviewKey != m_workingImage.cacheKey()) {
+        m_colorPreviewKey = m_workingImage.cacheKey();
+        m_colorPreviewBase = m_workingImage.scaled(QSize(640, 640), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    m_colorPreview = adjustedImage(m_colorPreviewBase, brightness, contrast, saturation);
+    if (m_colorPreview.isNull()) return {};
+    return QStringLiteral("image://color-preview/%1").arg(++m_colorPreviewRevision);
+}
+
+QImage ViewerController::colorPreviewImage(const QString &id) const
+{
+    return id == QString::number(m_colorPreviewRevision) ? m_colorPreview : QImage();
+}
+
+bool ViewerController::adjust(int brightness, int contrast, int saturation)
+{
+    if (!ensureWorkingImage()) return false;
+    return pushEdit(adjustedImage(m_workingImage, brightness, contrast, saturation));
 }
 
 void ViewerController::undo()
 {
     if (m_undo.isEmpty() || !ensureWorkingImage()) return;
+    const bool dirty = m_undo.constLast().cacheKey() != m_originalImageKey;
+    if (dirty && !writePreview(m_undo.constLast())) return;
     m_redo.append(m_workingImage);
     m_workingImage = m_undo.takeLast();
-    m_dirty = m_workingImage.cacheKey() != m_originalImageKey;
-    if (m_dirty) updatePreview();
-    else { ++m_previewRevision; emit editStateChanged(); emit currentChanged(); }
+    m_dirty = dirty;
+    notifyEditChanged();
 }
 
 void ViewerController::redo()
 {
     if (m_redo.isEmpty() || !ensureWorkingImage()) return;
+    if (!writePreview(m_redo.constLast())) return;
     m_undo.append(m_workingImage);
     m_workingImage = m_redo.takeLast();
     m_dirty = true;
-    updatePreview();
+    notifyEditChanged();
 }
 
 void ViewerController::discardEdits()
@@ -493,9 +533,7 @@ void ViewerController::discardEdits()
     m_redo.clear();
     m_dirty = false;
     resetTransform();
-    ++m_previewRevision;
-    emit editStateChanged();
-    emit currentChanged();
+    notifyEditChanged();
 }
 
 bool ViewerController::saveAs(const QString &value)
@@ -510,53 +548,82 @@ bool ViewerController::saveOverwrite()
     return hasImage() && writeImage(currentPath(), true);
 }
 
-bool ViewerController::writeImage(const QString &destination, bool atomicReplace)
+static QString saveImageFile(const QString &source, const QString &destination,
+                             QImage image, bool mirrored, int rotation)
 {
-    if (!ensureWorkingImage()) return false;
-    QImage image = m_workingImage;
+    if (image.isNull()) {
+        QImageReader reader(source);
+        reader.setAutoTransform(true);
+        image = reader.read();
+        if (image.isNull()) return reader.errorString();
+    }
     QTransform transform;
-    if (m_mirrored) transform.scale(-1, 1);
-    transform.rotate(m_rotation);
+    if (mirrored) transform.scale(-1, 1);
+    transform.rotate(rotation);
     image = image.transformed(transform, Qt::SmoothTransformation);
     const QFileInfo targetInfo(destination);
     QTemporaryFile temporary(targetInfo.absolutePath() + QStringLiteral("/.hyprmv-XXXXXX.%1").arg(targetInfo.suffix().isEmpty() ? QStringLiteral("png") : targetInfo.suffix()));
     temporary.setAutoRemove(true);
-    if (!temporary.open()) { emit error(temporary.errorString()); return false; }
+    if (!temporary.open()) return temporary.errorString();
     const QString temporaryPath = temporary.fileName();
     temporary.close();
     QImageWriter writer(temporaryPath);
     writer.setQuality(95);
-    if (!writer.write(image)) { emit error(writer.errorString()); return false; }
+    if (!writer.write(image)) return writer.errorString();
     const auto exiftool = QStandardPaths::findExecutable(QStringLiteral("exiftool"));
     if (!exiftool.isEmpty()) {
         QProcess metadata;
-        metadata.start(exiftool, {"-TagsFromFile", currentPath(), "-all:all",
+        metadata.start(exiftool, {"-TagsFromFile", source, "-all:all",
             "--Orientation", "--ImageWidth", "--ImageHeight", "--ExifImageWidth",
             "--ExifImageHeight", "--PixelXDimension", "--PixelYDimension",
             "--ThumbnailImage", "--PreviewImage", "-overwrite_original", temporaryPath});
         if (!metadata.waitForFinished(15000) || metadata.exitStatus() != QProcess::NormalExit
             || metadata.exitCode() != 0) {
-            emit error(QStringLiteral("Could not copy image metadata. The destination was left untouched. %1")
-                .arg(QString::fromLocal8Bit(metadata.readAllStandardError()).trimmed()));
-            return false;
+            return QStringLiteral("Could not copy image metadata. %1")
+                .arg(QString::fromLocal8Bit(metadata.readAllStandardError()).trimmed());
         }
     }
     QSaveFile output(destination);
     QFile input(temporaryPath);
-    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) {
-        emit error(QStringLiteral("Could not open save files for %1").arg(destination));
+    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly))
+        return QStringLiteral("Could not open save files for %1").arg(destination);
+    QByteArray chunk(256 * 1024, Qt::Uninitialized);
+    while (!input.atEnd()) {
+        const auto count = input.read(chunk.data(), chunk.size());
+        if (count <= 0 || output.write(chunk.constData(), count) != count)
+            return QStringLiteral("Could not write %1").arg(destination);
+    }
+    if (!output.commit()) return output.errorString();
+    return {};
+}
+
+bool ViewerController::writeImage(const QString &destination, bool atomicReplace)
+{
+    if (m_saving || destination.isEmpty()) return false;
+    if (QFileInfo(destination).suffix().compare(QStringLiteral("gif"), Qt::CaseInsensitive) == 0) {
+        emit error(QStringLiteral("GIF editing exports a still image. Use Save a copy and choose PNG, JPEG, or WebP."));
         return false;
     }
-    const auto encoded = input.readAll();
-    if (input.error() != QFileDevice::NoError || encoded.isEmpty()
-        || output.write(encoded) != encoded.size() || !output.commit()) {
-        emit error(QStringLiteral("Could not atomically save %1").arg(destination));
-        return false;
-    }
-    if (atomicReplace)
-        discardEdits();
-    else
-        open(destination);
+    const auto source = currentPath();
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, destination, atomicReplace] {
+        const auto failure = watcher->result();
+        watcher->deleteLater();
+        if (failure.isEmpty()) {
+            if (atomicReplace) discardEdits();
+            else open(destination);
+        }
+        m_saving = false;
+        emit savingChanged();
+        if (!failure.isEmpty()) emit error(failure);
+        emit saveFinished(failure.isEmpty());
+    });
+    m_saving = true;
+    emit savingChanged();
+    watcher->setFuture(QtConcurrent::run([source, destination, image = m_workingImage,
+                                          mirrored = m_mirrored, rotation = m_rotation] {
+        return saveImageFile(source, destination, image, mirrored, rotation);
+    }));
     return true;
 }
 
@@ -578,11 +645,11 @@ bool ViewerController::moveToTrash()
     const int old = m_index;
     const QString path = currentPath();
     if (!QFile::moveToTrash(path)) { emit error(QStringLiteral("Could not move image to Trash")); return false; }
+    ++m_directoryRequest;
     m_files.removeAt(old);
     m_index = m_files.isEmpty() ? -1 : qMin(old, m_files.size() - 1);
-    resetTransform();
     emit filesChanged();
-    emit currentChanged();
+    discardEdits();
     return true;
 }
 

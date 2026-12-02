@@ -33,12 +33,50 @@ ApplicationWindow {
     property string sidePanel: ""
     property bool cropMode: false
     property string lastImageUrl: ""
+    property bool colorAdjusting: false
+    property int activeColorPreview: -1
+
+    function clearColorPreview() {
+        activeColorPreview = -1
+        for (let i = 0; i < colorPreviews.count; ++i)
+            colorPreviews.itemAt(i).source = ""
+    }
+    onSidePanelChanged: if (sidePanel !== "tools") colorAdjusting = false
+    onColorAdjustingChanged: {
+        colorPreviewTimer.stop()
+        clearColorPreview()
+        brightnessSlider.value = 0
+        contrastSlider.value = 0
+        saturationSlider.value = 0
+    }
+
+    Timer {
+        id: colorPreviewTimer
+        interval: 32
+        onTriggered: {
+            const b = brightnessSlider.value
+            const c = contrastSlider.value
+            const s = saturationSlider.value
+            if (b || c || s) {
+                const next = root.activeColorPreview === 0 ? 1 : 0
+                const preview = colorPreviews.itemAt(next)
+                preview.source = viewer.colorPreview(b, c, s)
+                if (preview.status === Image.Ready)
+                    root.activeColorPreview = next
+            } else {
+                root.clearColorPreview()
+            }
+        }
+    }
     property bool filmstripReady: false
+    readonly property bool gifSelected: viewer.hasImage && /\.gif$/i.test(viewer.currentPath)
+    property bool gifPaused: false
     readonly property bool hasUnsavedEdits: viewer.dirty || viewer.rotation !== 0 || viewer.mirrored
     property var pendingNavigation: null
     property bool closingAfterConfirmation: false
 
     function protectEdits(action) {
+        if (viewer.saving) return
         if (!hasUnsavedEdits) {
             action()
             return
@@ -55,6 +93,10 @@ ApplicationWindow {
     }
 
     onClosing: function(event) {
+        if (viewer.saving) {
+            event.accepted = false
+            return
+        }
         if (!closingAfterConfirmation && hasUnsavedEdits) {
             event.accepted = false
             protectEdits(function() {
@@ -72,28 +114,43 @@ ApplicationWindow {
     function toggleFullscreen() { visibility = visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen }
     function translucent(color) { return Qt.rgba(color.r, color.g, color.b, viewer.windowOpacity) }
     function startCrop() {
-        if (!viewer.hasImage) return
+        if (imageItem.status !== Image.Ready) return
         cropMode = true
         cropAspectLocked = false
         sidePanel = ""
         Qt.callLater(cropLayer.resetSelection)
     }
     function applyCrop() {
-        var nx = cropRect.x / Math.max(1, cropLayer.width)
-        var ny = cropRect.y / Math.max(1, cropLayer.height)
-        var nw = cropRect.width / Math.max(1, cropLayer.width)
-        var nh = cropRect.height / Math.max(1, cropLayer.height)
-        if (viewer.crop(Math.round(nx * viewer.imageWidth), Math.round(ny * viewer.imageHeight),
-                        Math.round(nw * viewer.imageWidth), Math.round(nh * viewer.imageHeight)))
+        if (!cropLayer.visible || imageItem.width <= 0 || imageItem.height <= 0) return
+        const a = cropLayer.mapToItem(imageItem, cropRect.x, cropRect.y)
+        const b = cropLayer.mapToItem(imageItem, cropRect.x + cropRect.width, cropRect.y + cropRect.height)
+        const sx = imageItem.sourceSize.width / imageItem.width
+        const sy = imageItem.sourceSize.height / imageItem.height
+        const left = Math.round(Math.min(a.x, b.x) * sx)
+        const top = Math.round(Math.min(a.y, b.y) * sy)
+        const right = Math.round(Math.max(a.x, b.x) * sx)
+        const bottom = Math.round(Math.max(a.y, b.y) * sy)
+        if (viewer.crop(left, top, right - left, bottom - top))
             cropMode = false
     }
 
     Connections {
         target: viewer
+        function onSavingChanged() {
+            if (viewer.saving) savingPopup.open()
+            else savingPopup.close()
+        }
+        function onSaveFinished(success) {
+            if (success && unsavedDialog.visible && root.pendingNavigation)
+                root.continueNavigation()
+        }
         function onImageCollectionOpening() { root.filmstripReady = false }
         function onCurrentChanged() {
+            root.colorAdjusting = false
             if (infoList.visible) viewer.requestMetadata()
             if (root.lastImageUrl !== viewer.currentUrl) {
+                root.cropMode = false
+                root.gifPaused = false
                 root.lastImageUrl = viewer.currentUrl
                 root.resetView()
             }
@@ -107,24 +164,24 @@ ApplicationWindow {
         }
     }
 
-    Shortcut { sequence: "Left"; enabled: !viewer.browseMode; onActivated: root.protectEdits(() => viewer.previous()) }
-    Shortcut { sequence: "Right"; enabled: !viewer.browseMode; onActivated: root.protectEdits(() => viewer.next()) }
-    Shortcut { sequence: "Space"; enabled: !viewer.browseMode; onActivated: root.protectEdits(() => viewer.next()) }
-    Shortcut { sequence: "F11"; onActivated: root.toggleFullscreen() }
-    Shortcut { sequence: "Escape"; onActivated: root.visibility === Window.FullScreen ? root.toggleFullscreen() : root.close() }
-    Shortcut { sequence: "Ctrl+O"; onActivated: openDialog.open() }
-    Shortcut { sequence: "Ctrl+Shift+S"; onActivated: saveDialog.open() }
-    Shortcut { sequence: "Ctrl+C"; onActivated: viewer.copyImage() }
-    Shortcut { sequence: "Delete"; onActivated: trashDialog.open() }
-    Shortcut { sequence: "Ctrl++"; onActivated: root.zoomBy(1.2) }
-    Shortcut { sequence: "Ctrl+-"; onActivated: root.zoomBy(1 / 1.2) }
-    Shortcut { sequence: "Ctrl+0"; onActivated: root.resetView() }
-    Shortcut { sequence: "R"; onActivated: viewer.rotateRight() }
-    Shortcut { sequence: "Shift+R"; onActivated: viewer.rotateLeft() }
-    Shortcut { sequence: "I"; onActivated: root.sidePanel = root.sidePanel === "info" ? "" : "info" }
-    Shortcut { sequence: "Ctrl+Z"; onActivated: viewer.undo() }
-    Shortcut { sequence: "Ctrl+Shift+Z"; onActivated: viewer.redo() }
-    Shortcut { sequence: "Ctrl+S"; onActivated: if (root.hasUnsavedEdits) overwriteDialog.open() }
+    Shortcut { sequence: "Left"; enabled: !viewer.saving && !viewer.browseMode; onActivated: root.protectEdits(() => viewer.previous()) }
+    Shortcut { sequence: "Right"; enabled: !viewer.saving && !viewer.browseMode; onActivated: root.protectEdits(() => viewer.next()) }
+    Shortcut { sequence: "Space"; enabled: !viewer.saving && !viewer.browseMode; onActivated: root.protectEdits(() => viewer.next()) }
+    Shortcut { sequence: "F11"; enabled: !viewer.saving; onActivated: root.toggleFullscreen() }
+    Shortcut { sequence: "Escape"; enabled: !viewer.saving; onActivated: root.visibility === Window.FullScreen ? root.toggleFullscreen() : root.close() }
+    Shortcut { sequence: "Ctrl+O"; enabled: !viewer.saving; onActivated: openDialog.open() }
+    Shortcut { sequence: "Ctrl+Shift+S"; enabled: !viewer.saving; onActivated: saveDialog.open() }
+    Shortcut { sequence: "Ctrl+C"; enabled: !viewer.saving; onActivated: viewer.copyImage() }
+    Shortcut { sequence: "Delete"; enabled: !viewer.saving; onActivated: trashDialog.open() }
+    Shortcut { sequence: "Ctrl++"; enabled: !viewer.saving; onActivated: root.zoomBy(1.2) }
+    Shortcut { sequence: "Ctrl+-"; enabled: !viewer.saving; onActivated: root.zoomBy(1 / 1.2) }
+    Shortcut { sequence: "Ctrl+0"; enabled: !viewer.saving; onActivated: root.resetView() }
+    Shortcut { sequence: "R"; enabled: !viewer.saving; onActivated: viewer.rotateRight() }
+    Shortcut { sequence: "Shift+R"; enabled: !viewer.saving; onActivated: viewer.rotateLeft() }
+    Shortcut { sequence: "I"; enabled: !viewer.saving; onActivated: root.sidePanel = root.sidePanel === "info" ? "" : "info" }
+    Shortcut { sequence: "Ctrl+Z"; enabled: !viewer.saving; onActivated: viewer.undo() }
+    Shortcut { sequence: "Ctrl+Shift+Z"; enabled: !viewer.saving; onActivated: viewer.redo() }
+    Shortcut { sequence: "Ctrl+S"; enabled: !viewer.saving; onActivated: if (root.hasUnsavedEdits) overwriteDialog.open() }
 
     background: Rectangle { color: root.translucent(theme.base); radius: root.visibility === Window.FullScreen ? 0 : 12; border.color: theme.elevated }
 
@@ -160,6 +217,31 @@ ApplicationWindow {
                 Label { text: viewer.browseMode ? viewer.browsePath : viewer.displayName; color: theme.text; elide: Text.ElideMiddle; Layout.maximumWidth: 430 }
                 Label { visible: root.hasUnsavedEdits; text: "edited"; color: theme.accent; font.pixelSize: 11 }
                 Item { Layout.fillWidth: true }
+                HyprToolButton {
+                    visible: !viewer.browseMode && root.gifSelected && !viewer.dirty
+                    enabled: gifImage.status === Image.Ready && gifImage.frameCount > 1
+                    iconName: gifImage.playing && !gifImage.paused ? "media-playback-pause" : "media-playback-start"
+                    tip: gifImage.playing && !gifImage.paused ? "Pause GIF" : "Play GIF"
+                    onClicked: {
+                        if (!gifImage.playing) {
+                            gifImage.currentFrame = 0
+                            gifImage.playing = true
+                            root.gifPaused = false
+                        } else {
+                            root.gifPaused = !root.gifPaused
+                        }
+                    }
+                }
+                HyprToolButton {
+                    visible: !viewer.browseMode && root.gifSelected && !viewer.dirty
+                    enabled: gifImage.status === Image.Ready && gifImage.frameCount > 1
+                    iconName: "object-rotate-right"; tip: "Restart GIF"
+                    onClicked: {
+                        gifImage.currentFrame = 0
+                        gifImage.playing = true
+                        root.gifPaused = false
+                    }
+                }
                 HyprToolButton { iconName: "document-properties"; tip: "Information (I)"; enabled: !viewer.browseMode; checkable: true; checked: root.sidePanel === "info"; onClicked: root.sidePanel = root.sidePanel === "info" ? "" : "info" }
                 HyprToolButton { iconName: "applications-system"; tip: "Tools"; enabled: !viewer.browseMode; checkable: true; checked: root.sidePanel === "tools"; onClicked: root.sidePanel = root.sidePanel === "tools" ? "" : "tools" }
                 HyprToolButton { iconName: "settings"; tip: "Appearance settings"; onClicked: appearanceDialog.open() }
@@ -244,7 +326,7 @@ ApplicationWindow {
                 }
                 Flickable {
                     id: flick; anchors.fill: parent; clip: true; visible: viewer.hasImage && !viewer.browseMode
-                    contentWidth: Math.max(width, imageItem.width); contentHeight: Math.max(height, imageItem.height)
+                    contentWidth: Math.max(width, imageItem.orientedWidth); contentHeight: Math.max(height, imageItem.orientedHeight)
                     boundsBehavior: Flickable.StopAtBounds
                     ScrollBar.horizontal: ScrollBar {}
                     ScrollBar.vertical: ScrollBar {}
@@ -270,35 +352,102 @@ ApplicationWindow {
                     Image {
                         id: imageItem
                         source: viewer.currentUrl
+                        visible: status !== Image.Error && !gifImage.visible && (root.activeColorPreview < 0 || !root.colorAdjusting)
                         asynchronous: true; cache: !viewer.dirty; autoTransform: true
+                        retainWhileLoading: true
+                        property size displayedSize: Qt.size(0, 0)
                         onStatusChanged: {
+                            if (status === Image.Ready)
+                                displayedSize = sourceSize
+                            else if (status === Image.Null)
+                                displayedSize = Qt.size(0, 0)
                             if (status === Image.Ready || status === Image.Error)
                                 root.filmstripReady = true
                         }
                         fillMode: Image.PreserveAspectFit
-                        readonly property real fitScale: Math.min(flick.width / Math.max(1, sourceSize.width), flick.height / Math.max(1, sourceSize.height))
-                        width: sourceSize.width * (root.fitMode ? fitScale : root.zoom)
-                        height: sourceSize.height * (root.fitMode ? fitScale : root.zoom)
-                        x: Math.max(0, (flick.width - width) / 2)
-                        y: Math.max(0, (flick.height - height) / 2)
+                        readonly property bool quarterTurn: viewer.rotation % 180 !== 0
+                        readonly property real orientedWidth: quarterTurn ? height : width
+                        readonly property real orientedHeight: quarterTurn ? width : height
+                        readonly property real fitScale: Math.min(flick.width / Math.max(1, quarterTurn ? displayedSize.height : displayedSize.width),
+                                                                  flick.height / Math.max(1, quarterTurn ? displayedSize.width : displayedSize.height))
+                        width: displayedSize.width * (root.fitMode ? fitScale : root.zoom)
+                        height: displayedSize.height * (root.fitMode ? fitScale : root.zoom)
+                        x: (flick.contentWidth - width) / 2
+                        y: (flick.contentHeight - height) / 2
                         rotation: viewer.rotation
                         transform: Scale { origin.x: imageItem.width / 2; origin.y: imageItem.height / 2; xScale: viewer.mirrored ? -1 : 1 }
                         Behavior on width { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                         Behavior on height { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                     }
+                    AnimatedImage {
+                        id: gifImage
+                        source: !viewer.browseMode && root.gifSelected && !viewer.dirty
+                                && imageItem.status === Image.Ready ? viewer.currentUrl : ""
+                        visible: status === Image.Ready && !root.cropMode && !root.colorAdjusting
+                        paused: root.gifPaused || !visible
+                        onSourceChanged: playing = true
+                        cache: false
+                        x: imageItem.x; y: imageItem.y
+                        width: imageItem.width; height: imageItem.height
+                        fillMode: Image.PreserveAspectFit
+                        rotation: imageItem.rotation
+                        transform: Scale {
+                            origin.x: gifImage.width / 2
+                            origin.y: gifImage.height / 2
+                            xScale: viewer.mirrored ? -1 : 1
+                        }
+                    }
+                    Repeater {
+                        id: colorPreviews
+                        model: 2
+                        Image {
+                            id: preview
+                            required property int index
+                            x: imageItem.x; y: imageItem.y
+                            width: imageItem.width; height: imageItem.height
+                            visible: root.colorAdjusting && root.activeColorPreview === index
+                            // The provider exposes the latest frame on the GUI thread.
+                            asynchronous: false
+                            cache: false
+                            rotation: imageItem.rotation
+                            onStatusChanged: {
+                                if (status === Image.Ready && root.colorAdjusting)
+                                    root.activeColorPreview = index
+                            }
+                            transform: Scale {
+                                origin.x: preview.width / 2
+                                origin.y: preview.height / 2
+                                xScale: viewer.mirrored ? -1 : 1
+                            }
+                        }
+                    }
                     Item {
                         id: cropLayer
-                        x: imageItem.x; y: imageItem.y; width: imageItem.width; height: imageItem.height
+                        x: (flick.contentWidth - width) / 2
+                        y: (flick.contentHeight - height) / 2
+                        width: imageItem.orientedWidth
+                        height: imageItem.orientedHeight
+                        readonly property int pixelWidth: imageItem.quarterTurn ? imageItem.sourceSize.height : imageItem.sourceSize.width
+                        readonly property int pixelHeight: imageItem.quarterTurn ? imageItem.sourceSize.width : imageItem.sourceSize.height
                         visible: root.cropMode && imageItem.status === Image.Ready
                         z: 20
                         property bool interacting: false
                         property bool syncingFields: false
+                        // Keep the selection relative to the oriented image, independent of zoom.
+                        property rect selection: Qt.rect(0.1, 0.1, 0.8, 0.8)
 
                         function resetSelection() {
-                            cropRect.x = width * 0.1; cropRect.y = height * 0.1
-                            cropRect.width = width * 0.8; cropRect.height = height * 0.8
-                            root.cropAspect = cropRect.width / Math.max(1, cropRect.height)
+                            selection = Qt.rect(0.1, 0.1, 0.8, 0.8)
+                            projectSelection()
                             syncFields()
+                        }
+                        function projectSelection() {
+                            if (!visible || interacting || width <= 0 || height <= 0) return
+                            cropRect.x = selection.x * width
+                            cropRect.y = selection.y * height
+                            cropRect.width = selection.width * width
+                            cropRect.height = selection.height * height
+                            root.cropAspect = cropRect.width / cropRect.height
                         }
                         function syncNormalizedResize() {
                             cropRect.x = Math.max(0, Math.min(cropRect.x, width - cropRect.width))
@@ -307,19 +456,21 @@ ApplicationWindow {
                         }
                         function syncFields() {
                             if (!visible || width <= 0 || height <= 0) return
+                            selection = Qt.rect(cropRect.x / width, cropRect.y / height,
+                                                cropRect.width / width, cropRect.height / height)
                             syncingFields = true
-                            cropXField.value = Math.round(cropRect.x / width * viewer.imageWidth)
-                            cropYField.value = Math.round(cropRect.y / height * viewer.imageHeight)
-                            cropWField.value = Math.round(cropRect.width / width * viewer.imageWidth)
-                            cropHField.value = Math.round(cropRect.height / height * viewer.imageHeight)
+                            cropXField.value = Math.round(cropRect.x / width * pixelWidth)
+                            cropYField.value = Math.round(cropRect.y / height * pixelHeight)
+                            cropWField.value = Math.round(cropRect.width / width * pixelWidth)
+                            cropHField.value = Math.round(cropRect.height / height * pixelHeight)
                             syncingFields = false
                         }
                         function applyField(field) {
                             if (syncingFields || width <= 0 || height <= 0) return
-                            var px = cropXField.value / Math.max(1, viewer.imageWidth) * width
-                            var py = cropYField.value / Math.max(1, viewer.imageHeight) * height
-                            var pw = cropWField.value / Math.max(1, viewer.imageWidth) * width
-                            var ph = cropHField.value / Math.max(1, viewer.imageHeight) * height
+                            var px = cropXField.value / Math.max(1, pixelWidth) * width
+                            var py = cropYField.value / Math.max(1, pixelHeight) * height
+                            var pw = cropWField.value / Math.max(1, pixelWidth) * width
+                            var ph = cropHField.value / Math.max(1, pixelHeight) * height
                             if (field === "w" && root.cropAspectLocked) ph = pw / root.cropAspect
                             if (field === "h" && root.cropAspectLocked) pw = ph * root.cropAspect
                             cropRect.width = Math.max(24, Math.min(pw, width - px))
@@ -329,8 +480,11 @@ ApplicationWindow {
                             root.cropAspect = cropRect.width / Math.max(1, cropRect.height)
                             syncFields()
                         }
-                        onWidthChanged: if (visible && !interacting) resetSelection()
-                        onHeightChanged: if (visible && !interacting) resetSelection()
+                        onWidthChanged: projectSelection()
+                        onHeightChanged: projectSelection()
+                        onVisibleChanged: {
+                            if (visible) Qt.callLater(projectSelection)
+                        }
 
                         Rectangle { x: 0; y: 0; width: parent.width; height: cropRect.y; color: "#99000000" }
                         Rectangle { x: 0; y: cropRect.y + cropRect.height; width: parent.width; height: parent.height - y; color: "#99000000" }
@@ -350,7 +504,8 @@ ApplicationWindow {
                                 drag.minimumX: 0; drag.maximumX: cropLayer.width - cropRect.width
                                 drag.minimumY: 0; drag.maximumY: cropLayer.height - cropRect.height
                                 onPressed: cropLayer.interacting = true
-                                onPositionChanged: Qt.callLater(cropLayer.syncFields)
+                                onPositionChanged: if (drag.active) Qt.callLater(cropLayer.syncFields)
+                                onCanceled: { cropLayer.interacting = false; cropLayer.syncNormalizedResize() }
                                 onReleased: { cropLayer.interacting = false; cropLayer.syncNormalizedResize() }
                             }
 
@@ -414,10 +569,41 @@ ApplicationWindow {
                                         onPressed: mouse => cropRect.beginResize(mouse, parent)
                                         onPositionChanged: mouse => { if (pressed) cropRect.resizeFrom(modelData.edge, mouse, parent) }
                                         onReleased: cropRect.endResize()
+                                        onCanceled: cropRect.endResize()
                                     }
                                 }
                             }
                         }
+                    }
+                }
+                Timer {
+                    id: loadIndicatorDelay
+                    interval: 180
+                    running: flick.visible && imageItem.status === Image.Loading
+                    onTriggered: loadNotice.delayed = true
+                    onRunningChanged: if (running) loadNotice.delayed = false
+                }
+                Rectangle {
+                    id: loadNotice
+                    property bool delayed: false
+                    readonly property bool failed: imageItem.status === Image.Error
+                    visible: flick.visible && (failed || (delayed && imageItem.status === Image.Loading))
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: 12
+                    width: Math.min(parent.width - 24, loadLabel.implicitWidth + 24)
+                    height: loadLabel.implicitHeight + 16
+                    radius: 8
+                    color: theme.mantle
+                    border.color: failed ? theme.danger : theme.elevated
+                    Label {
+                        id: loadLabel
+                        anchors.fill: parent; anchors.margins: 8
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideMiddle
+                        color: theme.text
+                        text: (loadNotice.failed ? "Could not open " : "Loading ") + viewer.displayName
                     }
                 }
             }
@@ -459,7 +645,41 @@ ApplicationWindow {
                             Label { text: "Edit"; color: theme.muted; font.bold: true }
                             PanelButton { Layout.fillWidth: true; iconName: "transform-crop"; text: "Crop…"; enabled: viewer.hasImage; onClicked: root.startCrop() }
                             PanelButton { Layout.fillWidth: true; iconName: "image-resize"; text: "Resize…"; enabled: viewer.hasImage; onClicked: resizeDialog.open() }
-                            PanelButton { Layout.fillWidth: true; iconName: "image-adjust-colours"; text: "Adjust color…"; enabled: viewer.hasImage; onClicked: adjustDialog.open() }
+                            PanelButton { Layout.fillWidth: true; iconName: "image-adjust-colours"; text: "Adjust color"; enabled: viewer.hasImage; onClicked: root.colorAdjusting = !root.colorAdjusting }
+                            ColumnLayout {
+                                visible: root.colorAdjusting
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Label { text: "Brightness  " + brightnessSlider.value; color: theme.text }
+                                ThemeSlider {
+                                    id: brightnessSlider
+                                    from: -100; to: 100; stepSize: 1
+                                    Layout.fillWidth: true; trackColor: theme.elevated; accentColor: theme.accent
+                                    onValueChanged: if (root.colorAdjusting && !colorPreviewTimer.running) colorPreviewTimer.start()
+                                }
+                                Label { text: "Contrast  " + contrastSlider.value; color: theme.text }
+                                ThemeSlider {
+                                    id: contrastSlider
+                                    from: -100; to: 100; stepSize: 1
+                                    Layout.fillWidth: true; trackColor: theme.elevated; accentColor: theme.accent
+                                    onValueChanged: if (root.colorAdjusting && !colorPreviewTimer.running) colorPreviewTimer.start()
+                                }
+                                Label { text: "Saturation  " + saturationSlider.value; color: theme.text }
+                                ThemeSlider {
+                                    id: saturationSlider
+                                    from: -100; to: 100; stepSize: 1
+                                    Layout.fillWidth: true; trackColor: theme.elevated; accentColor: theme.accent
+                                    onValueChanged: if (root.colorAdjusting && !colorPreviewTimer.running) colorPreviewTimer.start()
+                                }
+                                RowLayout {
+                                    ModeTab { text: "Cancel"; onClicked: root.colorAdjusting = false }
+                                    ModeTab {
+                                        text: "Apply"; selected: true
+                                        enabled: brightnessSlider.value !== 0 || contrastSlider.value !== 0 || saturationSlider.value !== 0
+                                        onClicked: viewer.adjust(brightnessSlider.value, contrastSlider.value, saturationSlider.value)
+                                    }
+                                }
+                            }
                             Item { Layout.fillWidth: true; Layout.preferredHeight: 8 }
                             Label { text: "History"; color: theme.muted; font.bold: true }
                             RowLayout {
@@ -568,8 +788,21 @@ ApplicationWindow {
             RowLayout {
                 ModeTab { text: "Cancel"; onClicked: unsavedDialog.close() }
                 ModeTab { text: "Discard"; onClicked: { viewer.discardEdits(); root.continueNavigation() } }
-                ModeTab { text: "Save"; selected: true; onClicked: { if (viewer.saveOverwrite()) root.continueNavigation() } }
+                ModeTab { text: "Save"; selected: true; onClicked: viewer.saveOverwrite() }
             }
+        }
+    }
+    Popup {
+        id: savingPopup
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true; focus: true; padding: 18
+        closePolicy: Popup.NoAutoClose
+        background: Rectangle { color: theme.mantle; radius: 10; border.color: theme.elevated }
+        contentItem: RowLayout {
+            spacing: 12
+            BusyIndicator { running: savingPopup.visible; Layout.preferredWidth: 32; Layout.preferredHeight: 32 }
+            Label { text: "Saving image…"; color: theme.text }
         }
     }
     FileDialog { id: saveDialog; title: "Save transformed copy"; fileMode: FileDialog.SaveFile; currentFile: viewer.hasImage ? "file:///" + viewer.currentPath.replace(/\.[^.]+$/, "-edited.png") : ""; nameFilters: ["PNG image (*.png)", "JPEG image (*.jpg)", "WebP image (*.webp)"]; onAccepted: viewer.saveAs(selectedFile) }
@@ -663,31 +896,5 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
-        id: adjustDialog; title: ""; modal: true; anchors.centerIn: parent; padding: 18
-        onOpened: { brightnessSlider.value = 0; contrastSlider.value = 0; saturationSlider.value = 0 }
-        background: Rectangle { color: theme.mantle; radius: 10; border.color: theme.elevated }
-        contentItem: ColumnLayout {
-            spacing: 16
-            Label { text: "Adjust color"; color: theme.text; font.pixelSize: 17; font.bold: true }
-            GridLayout {
-                columns: 3; rowSpacing: 12; columnSpacing: 12
-                Label { text: "Brightness"; color: theme.text }
-                ThemeSlider { id: brightnessSlider; from: -100; to: 100; Layout.preferredWidth: 240; trackColor: theme.elevated; accentColor: theme.accent }
-                Label { text: Math.round(brightnessSlider.value); color: theme.muted; Layout.preferredWidth: 30 }
-                Label { text: "Contrast"; color: theme.text }
-                ThemeSlider { id: contrastSlider; from: -100; to: 100; Layout.preferredWidth: 240; trackColor: theme.elevated; accentColor: theme.accent }
-                Label { text: Math.round(contrastSlider.value); color: theme.muted; Layout.preferredWidth: 30 }
-                Label { text: "Saturation"; color: theme.text }
-                ThemeSlider { id: saturationSlider; from: -100; to: 100; Layout.preferredWidth: 240; trackColor: theme.elevated; accentColor: theme.accent }
-                Label { text: Math.round(saturationSlider.value); color: theme.muted; Layout.preferredWidth: 30 }
-            }
-            RowLayout {
-                Layout.alignment: Qt.AlignRight; spacing: 8
-                ModeTab { text: "Cancel"; onClicked: adjustDialog.close() }
-                ModeTab { text: "Apply"; selected: true; onClicked: { if (viewer.adjust(Math.round(brightnessSlider.value), Math.round(contrastSlider.value), Math.round(saturationSlider.value))) adjustDialog.close() } }
-            }
-        }
-    }
 }
 

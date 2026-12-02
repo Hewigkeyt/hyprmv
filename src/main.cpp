@@ -10,6 +10,23 @@
 #include <QQuickImageProvider>
 #include <QPainter>
 
+class ColorPreviewProvider final : public QQuickImageProvider
+{
+public:
+    explicit ColorPreviewProvider(const ViewerController &viewer)
+        : QQuickImageProvider(QQuickImageProvider::Image), m_viewer(viewer) {}
+
+    QImage requestImage(const QString &id, QSize *size, const QSize &) override
+    {
+        const auto image = m_viewer.colorPreviewImage(id);
+        if (size) *size = image.size();
+        return image;
+    }
+
+private:
+    const ViewerController &m_viewer;
+};
+
 class ThemeIconProvider final : public QQuickImageProvider
 {
 public:
@@ -47,6 +64,7 @@ int main(int argc, char *argv[])
     ViewerController viewer;
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("theme"), new ThemeIconProvider);
+    engine.addImageProvider(QStringLiteral("color-preview"), new ColorPreviewProvider(viewer));
     engine.rootContext()->setContextProperty(QStringLiteral("viewer"), &viewer);
     engine.loadFromModule(QStringLiteral("HyprMV"), QStringLiteral("Main"));
     if (engine.rootObjects().isEmpty()) return 1;
