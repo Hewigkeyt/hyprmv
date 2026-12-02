@@ -1,0 +1,631 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Dialogs
+import QtQuick.Window
+
+ApplicationWindow {
+    id: root
+    width: 1120; height: 760
+    minimumWidth: 720; minimumHeight: 480
+    visible: true
+    title: viewer.browseMode ? "Browse — HyprMV" : (viewer.hasImage ? viewer.displayName + " — HyprMV" : "HyprMV")
+    color: "transparent"
+    flags: Qt.Window | Qt.FramelessWindowHint
+
+    QtObject {
+        id: theme
+        readonly property string name: viewer.themeName
+        readonly property color base: name === "Catppuccin Mocha" ? "#1e1e2e" : name === "Nord" ? "#2e3440" : name === "Dracula" ? "#282a36" : name === "Gruvbox Dark" ? "#282828" : "#2d2a2e"
+        readonly property color mantle: name === "Catppuccin Mocha" ? "#181825" : name === "Nord" ? "#242933" : name === "Dracula" ? "#21222c" : name === "Gruvbox Dark" ? "#1d2021" : "#221f22"
+        readonly property color surface: name === "Catppuccin Mocha" ? "#313244" : name === "Nord" ? "#3b4252" : name === "Dracula" ? "#44475a" : name === "Gruvbox Dark" ? "#3c3836" : "#403e41"
+        readonly property color elevated: name === "Catppuccin Mocha" ? "#45475a" : name === "Nord" ? "#4c566a" : name === "Dracula" ? "#6272a4" : name === "Gruvbox Dark" ? "#504945" : "#5b585c"
+        readonly property color text: name === "Catppuccin Mocha" ? "#cdd6f4" : name === "Nord" ? "#eceff4" : name === "Dracula" ? "#f8f8f2" : name === "Gruvbox Dark" ? "#ebdbb2" : "#fcfcfa"
+        readonly property color muted: name === "Catppuccin Mocha" ? "#7f849c" : name === "Nord" ? "#81a1c1" : name === "Dracula" ? "#6272a4" : name === "Gruvbox Dark" ? "#a89984" : "#a9a7a9"
+        readonly property color accent: name === "Catppuccin Mocha" ? "#89b4fa" : name === "Nord" ? "#88c0d0" : name === "Dracula" ? "#bd93f9" : name === "Gruvbox Dark" ? "#fabd2f" : "#ff6188"
+        readonly property color hover: surface
+        readonly property color pressed: elevated
+        readonly property color danger: name === "Nord" ? "#bf616a" : name === "Gruvbox Dark" ? "#fb4934" : "#ff6188"
+    }
+
+    property real zoom: 1.0
+    property bool fitMode: true
+    property string sidePanel: ""
+    property bool cropMode: false
+    property string lastImageUrl: ""
+    property bool filmstripReady: false
+    property bool cropAspectLocked: false
+    property real cropAspect: 1.0
+
+    function resetView() { zoom = 1.0; fitMode = true; flick.contentX = 0; flick.contentY = 0 }
+    function zoomBy(factor) { fitMode = false; zoom = Math.max(0.05, Math.min(16, zoom * factor)) }
+    function actualSize() { fitMode = false; zoom = 1.0; flick.contentX = 0; flick.contentY = 0 }
+    function toggleFullscreen() { visibility = visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen }
+    function translucent(color) { return Qt.rgba(color.r, color.g, color.b, viewer.windowOpacity) }
+    function startCrop() {
+        if (!viewer.hasImage) return
+        cropMode = true
+        cropAspectLocked = false
+        sidePanel = ""
+        Qt.callLater(cropLayer.resetSelection)
+    }
+    function applyCrop() {
+        var nx = cropRect.x / Math.max(1, cropLayer.width)
+        var ny = cropRect.y / Math.max(1, cropLayer.height)
+        var nw = cropRect.width / Math.max(1, cropLayer.width)
+        var nh = cropRect.height / Math.max(1, cropLayer.height)
+        if (viewer.crop(Math.round(nx * viewer.imageWidth), Math.round(ny * viewer.imageHeight),
+                        Math.round(nw * viewer.imageWidth), Math.round(nh * viewer.imageHeight)))
+            cropMode = false
+    }
+
+    Connections {
+        target: viewer
+        function onImageCollectionOpening() { root.filmstripReady = false }
+        function onCurrentChanged() {
+            if (root.lastImageUrl !== viewer.currentUrl) {
+                root.lastImageUrl = viewer.currentUrl
+                root.resetView()
+            }
+        }
+        function onError(message) { errorDialog.text = message; errorDialog.open() }
+        function onBrowseChanged() {
+            if (viewer.browseMode) {
+                browser.currentIndex = browser.count > 0 ? 0 : -1
+                browser.forceActiveFocus()
+            }
+        }
+    }
+
+    Shortcut { sequence: "Left"; enabled: !viewer.browseMode; onActivated: viewer.previous() }
+    Shortcut { sequence: "Right"; enabled: !viewer.browseMode; onActivated: viewer.next() }
+    Shortcut { sequence: "Space"; enabled: !viewer.browseMode; onActivated: viewer.next() }
+    Shortcut { sequence: "F11"; onActivated: root.toggleFullscreen() }
+    Shortcut { sequence: "Escape"; onActivated: root.visibility === Window.FullScreen ? root.toggleFullscreen() : root.close() }
+    Shortcut { sequence: "Ctrl+O"; onActivated: openDialog.open() }
+    Shortcut { sequence: "Ctrl+Shift+S"; onActivated: saveDialog.open() }
+    Shortcut { sequence: "Ctrl+C"; onActivated: viewer.copyImage() }
+    Shortcut { sequence: "Delete"; onActivated: trashDialog.open() }
+    Shortcut { sequence: "Ctrl++"; onActivated: root.zoomBy(1.2) }
+    Shortcut { sequence: "Ctrl+-"; onActivated: root.zoomBy(1 / 1.2) }
+    Shortcut { sequence: "Ctrl+0"; onActivated: root.resetView() }
+    Shortcut { sequence: "R"; onActivated: viewer.rotateRight() }
+    Shortcut { sequence: "Shift+R"; onActivated: viewer.rotateLeft() }
+    Shortcut { sequence: "I"; onActivated: root.sidePanel = root.sidePanel === "info" ? "" : "info" }
+    Shortcut { sequence: "Ctrl+Z"; onActivated: viewer.undo() }
+    Shortcut { sequence: "Ctrl+Shift+Z"; onActivated: viewer.redo() }
+    Shortcut { sequence: "Ctrl+S"; onActivated: if (viewer.dirty) overwriteDialog.open() }
+
+    background: Rectangle { color: root.translucent(theme.base); radius: root.visibility === Window.FullScreen ? 0 : 12; border.color: theme.elevated }
+
+    ColumnLayout {
+        anchors.fill: parent; spacing: 0
+
+        Rectangle {
+            Layout.fillWidth: true; Layout.preferredHeight: 52
+            color: root.translucent(theme.mantle)
+            DragHandler { target: null; onActiveChanged: if (active) root.startSystemMove() }
+            RowLayout {
+                anchors.fill: parent; anchors.margins: 7; spacing: 3
+                HyprToolButton { iconName: viewer.browseMode ? "go-up" : "go-previous"; tip: viewer.browseMode ? "Parent folder" : "Previous (Left)"; enabled: viewer.browseMode || viewer.hasImage; onClicked: viewer.browseMode ? viewer.browseUp() : viewer.previous() }
+                HyprToolButton { iconName: viewer.browseMode ? "go-home" : "go-next"; tip: viewer.browseMode ? "Pictures" : "Next (Right)"; enabled: viewer.browseMode || viewer.hasImage; onClicked: viewer.browseMode ? viewer.openBrowse("") : viewer.next() }
+                Rectangle {
+                    Layout.preferredWidth: modeRow.implicitWidth + 6
+                    Layout.preferredHeight: 38
+                    radius: 9; color: theme.base; border.color: theme.surface
+                    Row {
+                        id: modeRow; anchors.centerIn: parent; spacing: 2
+                        ModeTab {
+                            text: "Browse"; selected: viewer.browseMode
+                            onClicked: viewer.returnToBrowse()
+                        }
+                        ModeTab {
+                            text: "View"; selected: !viewer.browseMode
+                            enabled: !viewer.browseMode || viewer.browseHasImages
+                            onClicked: viewer.viewBrowseFolder()
+                        }
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                Label { text: viewer.browseMode ? viewer.browsePath : viewer.displayName; color: theme.text; elide: Text.ElideMiddle; Layout.maximumWidth: 430 }
+                Label { visible: viewer.dirty; text: "edited"; color: theme.accent; font.pixelSize: 11 }
+                Item { Layout.fillWidth: true }
+                HyprToolButton { iconName: "document-properties"; tip: "Information (I)"; enabled: !viewer.browseMode; checkable: true; checked: root.sidePanel === "info"; onClicked: root.sidePanel = root.sidePanel === "info" ? "" : "info" }
+                HyprToolButton { iconName: "applications-system"; tip: "Tools"; enabled: !viewer.browseMode; checkable: true; checked: root.sidePanel === "tools"; onClicked: root.sidePanel = root.sidePanel === "tools" ? "" : "tools" }
+                HyprToolButton { iconName: "settings"; tip: "Appearance settings"; onClicked: appearanceDialog.open() }
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
+            Rectangle {
+                Layout.fillWidth: true; Layout.fillHeight: true; color: root.translucent(theme.base)
+                Text {
+                    anchors.centerIn: parent; visible: !viewer.hasImage && !viewer.browseMode
+                    text: "Drop an image here\nor press Ctrl+O"; color: theme.muted
+                    horizontalAlignment: Text.AlignHCenter; font.pixelSize: 22; lineHeight: 1.5
+                }
+                DropArea {
+                    anchors.fill: parent
+                    onDropped: drop => {
+                        if (!drop.hasUrls) return
+                        if (drop.urls.length === 1) viewer.open(drop.urls[0])
+                        else viewer.openMany(drop.urls)
+                    }
+                }
+                GridView {
+                    id: browser
+                    anchors.fill: parent; anchors.margins: 18
+                    visible: viewer.browseMode; clip: true
+                    cellWidth: 152; cellHeight: 142
+                    model: viewer.browseEntries
+                    keyNavigationEnabled: true
+                    activeFocusOnTab: true
+                    highlightMoveDuration: 100
+                    highlight: Rectangle { radius: 9; color: "transparent"; border.width: 2; border.color: theme.accent }
+                    ScrollBar.vertical: ScrollBar {}
+                    Component.onCompleted: if (visible) forceActiveFocus()
+                    Keys.onPressed: event => {
+                        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                            if (currentIndex >= 0) viewer.activateBrowseEntry(currentIndex)
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_Backspace) {
+                            viewer.browseUp()
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_Space || event.key === Qt.Key_V) {
+                            if (viewer.browseHasImages) viewer.viewBrowseFolder()
+                            event.accepted = true
+                        }
+                    }
+                    delegate: Item {
+                        required property var modelData
+                        required property int index
+                        width: browser.cellWidth; height: browser.cellHeight
+                        Rectangle {
+                            anchors.fill: parent; anchors.margins: 5; radius: 9
+                            color: browseMouse.containsMouse ? theme.hover : "transparent"
+                            Column {
+                                anchors.fill: parent; anchors.margins: 7; spacing: 7
+                                Rectangle {
+                                    width: parent.width; height: 94; radius: 7
+                                    color: modelData.isDir ? theme.surface : theme.mantle
+                                    FolderIcon { anchors.centerIn: parent; visible: modelData.isDir; color: theme.accent }
+                                    Image {
+                                        anchors.fill: parent; anchors.margins: 3
+                                        visible: !modelData.isDir; source: modelData.url
+                                        asynchronous: true; fillMode: Image.PreserveAspectCrop
+                                        sourceSize.width: 280; sourceSize.height: 190
+                                    }
+                                }
+                                Label { width: parent.width; text: modelData.name; color: theme.text; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideMiddle; font.pixelSize: 12 }
+                            }
+                            MouseArea {
+                                id: browseMouse; anchors.fill: parent; hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: { browser.currentIndex = index; browser.forceActiveFocus() }
+                                onDoubleClicked: viewer.activateBrowseEntry(index)
+                            }
+                        }
+                    }
+                    Text {
+                        anchors.centerIn: parent; visible: browser.count === 0
+                        text: "No folders or images here"; color: theme.muted; font.pixelSize: 18
+                    }
+                }
+                Flickable {
+                    id: flick; anchors.fill: parent; clip: true; visible: viewer.hasImage && !viewer.browseMode
+                    contentWidth: Math.max(width, imageItem.width); contentHeight: Math.max(height, imageItem.height)
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.horizontal: ScrollBar {}
+                    ScrollBar.vertical: ScrollBar {}
+                    WheelHandler {
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        acceptedModifiers: Qt.ControlModifier
+                        onWheel: event => {
+                            var delta = event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y
+                            if (delta !== 0) {
+                                // Smooth pixel deltas need proportional scaling; a mouse
+                                // wheel step remains close to the existing 12% increment.
+                                root.zoomBy(Math.pow(1.001, delta))
+                                event.accepted = true
+                            } else {
+                                event.accepted = false
+                            }
+                        }
+                    }
+                    HoverHandler {
+                        enabled: viewer.hasImage && !root.cropMode
+                        cursorShape: flick.dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                    }
+                    Image {
+                        id: imageItem
+                        source: viewer.currentUrl
+                        asynchronous: true; cache: !viewer.dirty; autoTransform: true
+                        onStatusChanged: {
+                            if (status === Image.Ready || status === Image.Error)
+                                root.filmstripReady = true
+                        }
+                        fillMode: Image.PreserveAspectFit
+                        readonly property real fitScale: Math.min(flick.width / Math.max(1, sourceSize.width), flick.height / Math.max(1, sourceSize.height))
+                        width: sourceSize.width * (root.fitMode ? fitScale : root.zoom)
+                        height: sourceSize.height * (root.fitMode ? fitScale : root.zoom)
+                        x: Math.max(0, (flick.width - width) / 2)
+                        y: Math.max(0, (flick.height - height) / 2)
+                        rotation: viewer.rotation
+                        transform: Scale { origin.x: imageItem.width / 2; origin.y: imageItem.height / 2; xScale: viewer.mirrored ? -1 : 1 }
+                        Behavior on width { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                        Behavior on height { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                    }
+                    Item {
+                        id: cropLayer
+                        x: imageItem.x; y: imageItem.y; width: imageItem.width; height: imageItem.height
+                        visible: root.cropMode && imageItem.status === Image.Ready
+                        z: 20
+                        property bool interacting: false
+                        property bool syncingFields: false
+
+                        function resetSelection() {
+                            cropRect.x = width * 0.1; cropRect.y = height * 0.1
+                            cropRect.width = width * 0.8; cropRect.height = height * 0.8
+                            root.cropAspect = cropRect.width / Math.max(1, cropRect.height)
+                            syncFields()
+                        }
+                        function syncNormalizedResize() {
+                            cropRect.x = Math.max(0, Math.min(cropRect.x, width - cropRect.width))
+                            cropRect.y = Math.max(0, Math.min(cropRect.y, height - cropRect.height))
+                            syncFields()
+                        }
+                        function syncFields() {
+                            if (!visible || width <= 0 || height <= 0) return
+                            syncingFields = true
+                            cropXField.value = Math.round(cropRect.x / width * viewer.imageWidth)
+                            cropYField.value = Math.round(cropRect.y / height * viewer.imageHeight)
+                            cropWField.value = Math.round(cropRect.width / width * viewer.imageWidth)
+                            cropHField.value = Math.round(cropRect.height / height * viewer.imageHeight)
+                            syncingFields = false
+                        }
+                        function applyField(field) {
+                            if (syncingFields || width <= 0 || height <= 0) return
+                            var px = cropXField.value / Math.max(1, viewer.imageWidth) * width
+                            var py = cropYField.value / Math.max(1, viewer.imageHeight) * height
+                            var pw = cropWField.value / Math.max(1, viewer.imageWidth) * width
+                            var ph = cropHField.value / Math.max(1, viewer.imageHeight) * height
+                            if (field === "w" && root.cropAspectLocked) ph = pw / root.cropAspect
+                            if (field === "h" && root.cropAspectLocked) pw = ph * root.cropAspect
+                            cropRect.width = Math.max(24, Math.min(pw, width - px))
+                            cropRect.height = Math.max(24, Math.min(ph, height - py))
+                            cropRect.x = Math.max(0, Math.min(px, width - cropRect.width))
+                            cropRect.y = Math.max(0, Math.min(py, height - cropRect.height))
+                            root.cropAspect = cropRect.width / Math.max(1, cropRect.height)
+                            syncFields()
+                        }
+                        onWidthChanged: if (visible && !interacting) resetSelection()
+                        onHeightChanged: if (visible && !interacting) resetSelection()
+
+                        Rectangle { x: 0; y: 0; width: parent.width; height: cropRect.y; color: "#99000000" }
+                        Rectangle { x: 0; y: cropRect.y + cropRect.height; width: parent.width; height: parent.height - y; color: "#99000000" }
+                        Rectangle { x: 0; y: cropRect.y; width: cropRect.x; height: cropRect.height; color: "#99000000" }
+                        Rectangle { x: cropRect.x + cropRect.width; y: cropRect.y; width: parent.width - x; height: cropRect.height; color: "#99000000" }
+
+                        Rectangle {
+                            id: cropRect
+                            color: "transparent"; border.width: 2; border.color: theme.accent
+                            property real startX; property real startY; property real startW; property real startH
+                            property real pointerX; property real pointerY
+
+                            MouseArea {
+                                anchors.fill: parent; anchors.margins: 9
+                                cursorShape: Qt.SizeAllCursor
+                                drag.target: cropRect
+                                drag.minimumX: 0; drag.maximumX: cropLayer.width - cropRect.width
+                                drag.minimumY: 0; drag.maximumY: cropLayer.height - cropRect.height
+                                onPressed: cropLayer.interacting = true
+                                onPositionChanged: Qt.callLater(cropLayer.syncFields)
+                                onReleased: { cropLayer.interacting = false; cropLayer.syncNormalizedResize() }
+                            }
+
+                            function beginResize(mouse, handle) {
+                                cropLayer.interacting = true
+                                startX = x; startY = y; startW = width; startH = height
+                                var point = handle.mapToItem(cropLayer, mouse.x, mouse.y)
+                                pointerX = point.x; pointerY = point.y
+                            }
+                            function resizeFrom(edge, mouse, handle) {
+                                var point = handle.mapToItem(cropLayer, mouse.x, mouse.y)
+                                var dx = point.x - pointerX; var dy = point.y - pointerY
+                                var newX = startX; var newY = startY; var newW = startW; var newH = startH
+                                if (edge.indexOf("r") >= 0) newW = Math.min(cropLayer.width - startX, Math.max(24, startW + dx))
+                                if (edge.indexOf("l") >= 0) { newW = Math.min(startX + startW, Math.max(24, startW - dx)); newX = startX + startW - newW }
+                                if (root.cropAspectLocked) {
+                                    var horizontalEdge = edge.indexOf("l") >= 0 || edge.indexOf("r") >= 0
+                                    if (!horizontalEdge) {
+                                        if (edge.indexOf("b") >= 0) newH = Math.min(cropLayer.height - startY, Math.max(24, startH + dy))
+                                        if (edge.indexOf("t") >= 0) { newH = Math.min(startY + startH, Math.max(24, startH - dy)); newY = startY + startH - newH }
+                                        newW = newH * root.cropAspect
+                                        newX = startX + (startW - newW) / 2
+                                    } else {
+                                        newH = Math.max(24, newW / root.cropAspect)
+                                    }
+                                    if (newH > cropLayer.height) { newH = cropLayer.height; newW = newH * root.cropAspect }
+                                    if (edge.indexOf("t") >= 0) newY = startY + startH - newH
+                                    if (newY < 0) { newY = 0; newH = startY + startH; newW = newH * root.cropAspect; if (edge.indexOf("l") >= 0) newX = startX + startW - newW }
+                                    if (newY + newH > cropLayer.height) { newH = cropLayer.height - newY; newW = newH * root.cropAspect }
+                                    if (newX < 0) { newX = 0; newW = startX + startW; newH = newW / root.cropAspect }
+                                    if (newX + newW > cropLayer.width) { newW = cropLayer.width - newX; newH = newW / root.cropAspect }
+                                } else {
+                                    if (edge.indexOf("b") >= 0) newH = Math.min(cropLayer.height - startY, Math.max(24, startH + dy))
+                                    if (edge.indexOf("t") >= 0) { newH = Math.min(startY + startH, Math.max(24, startH - dy)); newY = startY + startH - newH }
+                                }
+                                x = Math.max(0, newX); y = Math.max(0, newY); width = Math.min(newW, cropLayer.width - x); height = Math.min(newH, cropLayer.height - y)
+                                cropLayer.syncFields()
+                            }
+                            function endResize() { cropLayer.interacting = false; root.cropAspect = width / Math.max(1, height) }
+
+                            Repeater {
+                                model: [
+                                    { edge: "tl", ax: 0, ay: 0, cursor: Qt.SizeFDiagCursor },
+                                    { edge: "t", ax: 0.5, ay: 0, cursor: Qt.SizeVerCursor },
+                                    { edge: "tr", ax: 1, ay: 0, cursor: Qt.SizeBDiagCursor },
+                                    { edge: "r", ax: 1, ay: 0.5, cursor: Qt.SizeHorCursor },
+                                    { edge: "br", ax: 1, ay: 1, cursor: Qt.SizeFDiagCursor },
+                                    { edge: "b", ax: 0.5, ay: 1, cursor: Qt.SizeVerCursor },
+                                    { edge: "bl", ax: 0, ay: 1, cursor: Qt.SizeBDiagCursor },
+                                    { edge: "l", ax: 0, ay: 0.5, cursor: Qt.SizeHorCursor }
+                                ]
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: 14; height: 14; radius: 7
+                                    x: modelData.ax * cropRect.width - width / 2
+                                    y: modelData.ay * cropRect.height - height / 2
+                                    color: theme.accent; border.width: 2; border.color: theme.text
+                                    MouseArea {
+                                        anchors.fill: parent; anchors.margins: -7
+                                        cursorShape: modelData.cursor
+                                        onPressed: mouse => cropRect.beginResize(mouse, parent)
+                                        onPositionChanged: mouse => { if (pressed) cropRect.resizeFrom(modelData.edge, mouse, parent) }
+                                        onReleased: cropRect.endResize()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: root.sidePanel !== "" && !viewer.browseMode; Layout.preferredWidth: visible ? 310 : 0; Layout.fillHeight: true
+                color: root.translucent(theme.mantle)
+                ColumnLayout {
+                    anchors.fill: parent; anchors.margins: 18; spacing: 12
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: root.sidePanel === "info" ? "Information" : "Tools"; color: theme.text; font.pixelSize: 18; font.bold: true }
+                        Item { Layout.fillWidth: true }
+                        HyprToolButton { iconName: "window-close"; tip: "Close panel"; implicitWidth: 30; implicitHeight: 30; onClicked: root.sidePanel = "" }
+                    }
+                    ListView {
+                        visible: root.sidePanel === "info"
+                        Layout.fillWidth: true; Layout.fillHeight: true; clip: true; model: visible ? viewer.metadata : []
+                        delegate: Column { required property var modelData; width: ListView.view.width; spacing: 3
+                            Label { text: modelData.label; color: theme.muted; font.pixelSize: 11 }
+                            Label { text: modelData.value; color: theme.text; width: parent.width; wrapMode: Text.WrapAnywhere }
+                            Item { width: 1; height: 10 }
+                        }
+                    }
+                    Flickable {
+                        visible: root.sidePanel === "tools"
+                        Layout.fillWidth: true; Layout.fillHeight: true
+                        contentHeight: toolColumn.implicitHeight; clip: true
+                        ScrollBar.vertical: ScrollBar {}
+                        ColumnLayout {
+                            id: toolColumn; width: parent.width; spacing: 8
+                            Label { text: "Transform"; color: theme.muted; font.bold: true }
+                            PanelButton { Layout.fillWidth: true; iconName: "object-rotate-left"; text: "Rotate left"; enabled: viewer.hasImage; onClicked: viewer.rotateLeft() }
+                            PanelButton { Layout.fillWidth: true; iconName: "object-rotate-right"; text: "Rotate right"; enabled: viewer.hasImage; onClicked: viewer.rotateRight() }
+                            PanelButton { Layout.fillWidth: true; iconName: "object-flip-horizontal"; text: "Mirror horizontally"; enabled: viewer.hasImage; onClicked: viewer.mirror() }
+                            Item { Layout.fillWidth: true; Layout.preferredHeight: 8 }
+                            Label { text: "Edit"; color: theme.muted; font.bold: true }
+                            PanelButton { Layout.fillWidth: true; iconName: "transform-crop"; text: "Crop…"; enabled: viewer.hasImage; onClicked: root.startCrop() }
+                            PanelButton { Layout.fillWidth: true; iconName: "image-resize"; text: "Resize…"; enabled: viewer.hasImage; onClicked: resizeDialog.open() }
+                            PanelButton { Layout.fillWidth: true; iconName: "image-adjust-colours"; text: "Adjust color…"; enabled: viewer.hasImage; onClicked: adjustDialog.open() }
+                            Item { Layout.fillWidth: true; Layout.preferredHeight: 8 }
+                            Label { text: "History"; color: theme.muted; font.bold: true }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 8
+                                PanelButton { Layout.fillWidth: true; iconName: "edit-undo"; text: "Undo"; enabled: viewer.canUndo; onClicked: viewer.undo() }
+                                PanelButton { Layout.fillWidth: true; iconName: "edit-redo"; text: "Redo"; enabled: viewer.canRedo; onClicked: viewer.redo() }
+                            }
+                            Item { Layout.fillWidth: true; Layout.preferredHeight: 8 }
+                            Label { text: "File"; color: theme.muted; font.bold: true }
+                            PanelButton { Layout.fillWidth: true; iconName: "document-save"; text: "Save changes"; enabled: viewer.dirty; onClicked: overwriteDialog.open() }
+                            PanelButton { Layout.fillWidth: true; iconName: "document-save-as"; text: "Save a copy…"; enabled: viewer.hasImage; onClicked: saveDialog.open() }
+                            PanelButton { Layout.fillWidth: true; iconName: "edit-clear"; text: "Discard edits"; enabled: viewer.dirty; onClicked: discardDialog.open() }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            visible: root.cropMode
+            Layout.fillWidth: true; Layout.preferredHeight: visible ? 46 : 0
+            color: root.translucent(theme.mantle); border.color: theme.surface
+            RowLayout {
+                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8; spacing: 5
+                FixedIcon { name: "transform-crop"; size: 18; color: theme.accent }
+                Label { text: "Crop"; color: theme.text; font.bold: true }
+                Label { text: "X"; color: theme.muted; font.pixelSize: 11 }
+                CropSpinBox { id: cropXField; baseColor: theme.base; surfaceColor: theme.surface; textColor: theme.text; accentColor: theme.accent; onValueModified: cropLayer.applyField("x") }
+                Label { text: "Y"; color: theme.muted; font.pixelSize: 11 }
+                CropSpinBox { id: cropYField; baseColor: theme.base; surfaceColor: theme.surface; textColor: theme.text; accentColor: theme.accent; onValueModified: cropLayer.applyField("y") }
+                Label { text: "W"; color: theme.muted; font.pixelSize: 11 }
+                CropSpinBox { id: cropWField; from: 1; baseColor: theme.base; surfaceColor: theme.surface; textColor: theme.text; accentColor: theme.accent; onValueModified: cropLayer.applyField("w") }
+                Label { text: "H"; color: theme.muted; font.pixelSize: 11 }
+                CropSpinBox { id: cropHField; from: 1; baseColor: theme.base; surfaceColor: theme.surface; textColor: theme.text; accentColor: theme.accent; onValueModified: cropLayer.applyField("h") }
+                Item { Layout.fillWidth: true; Layout.minimumWidth: 4 }
+                ModeTab { text: "Lock"; implicitWidth: 52; selected: root.cropAspectLocked; onClicked: { root.cropAspectLocked = !root.cropAspectLocked; root.cropAspect = cropRect.width / Math.max(1, cropRect.height) } }
+                ModeTab { text: "Reset"; implicitWidth: 52; onClicked: cropLayer.resetSelection() }
+                ModeTab { text: "Cancel"; implicitWidth: 56; onClicked: root.cropMode = false }
+                ModeTab { text: "Apply"; implicitWidth: 54; selected: true; onClicked: root.applyCrop() }
+            }
+        }
+
+        Rectangle {
+            visible: viewer.thumbnailsVisible && viewer.files.length > 1 && !viewer.browseMode
+            Layout.fillWidth: true; Layout.preferredHeight: visible ? 104 : 0; color: root.translucent(theme.mantle)
+            ListView {
+                anchors.fill: parent; anchors.margins: 8; orientation: ListView.Horizontal
+                spacing: 8; clip: true
+                model: parent.visible && root.filmstripReady ? viewer.files : []
+                currentIndex: viewer.currentIndex
+                onCurrentIndexChanged: positionViewAtIndex(currentIndex, ListView.Contain)
+                delegate: Rectangle {
+                    required property int index; width: 88; height: 88; radius: 8
+                    color: index === viewer.currentIndex ? theme.accent : theme.elevated
+                    Image { anchors.fill: parent; anchors.margins: 3; source: viewer.thumbnailUrl(index); asynchronous: true; fillMode: Image.PreserveAspectCrop; sourceSize.width: 180; sourceSize.height: 180 }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: viewer.setCurrentIndex(index) }
+                }
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true; Layout.preferredHeight: 46; color: root.translucent(theme.surface)
+            RowLayout { anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12
+                HyprToolButton {
+                    iconName: "view-preview"; tip: viewer.thumbnailsVisible ? "Hide thumbnails" : "Show thumbnails"
+                    checkable: true; checked: viewer.thumbnailsVisible
+                    visible: !viewer.browseMode; enabled: viewer.files.length > 1
+                    implicitWidth: 32; implicitHeight: 32
+                    onClicked: viewer.thumbnailsVisible = !viewer.thumbnailsVisible
+                }
+                Label { text: viewer.browseMode ? viewer.browseEntries.length + " items" : viewer.statusText; color: theme.muted; font.pixelSize: 12 }
+                Item { Layout.fillWidth: true }
+                Label { visible: !viewer.browseMode; text: root.fitMode ? "Fit" : Math.round(root.zoom * 100) + "%"; color: theme.muted; font.pixelSize: 12 }
+                HyprToolButton { visible: !viewer.browseMode; iconName: "zoom-out"; tip: "Zoom out"; enabled: viewer.hasImage; implicitWidth: 32; implicitHeight: 32; onClicked: root.zoomBy(1 / 1.2) }
+                HyprToolButton { visible: !viewer.browseMode; iconName: "zoom-in"; tip: "Zoom in"; enabled: viewer.hasImage; implicitWidth: 32; implicitHeight: 32; onClicked: root.zoomBy(1.2) }
+                HyprToolButton { visible: !viewer.browseMode; iconName: "zoom-fit-best"; tip: "Fit image"; enabled: viewer.hasImage; implicitWidth: 32; implicitHeight: 32; onClicked: root.resetView() }
+                HyprToolButton { visible: !viewer.browseMode; glyph: "100%"; glyphFontSize: 11; tip: "Actual size"; enabled: viewer.hasImage; implicitWidth: 52; implicitHeight: 32; onClicked: root.actualSize() }
+            }
+        }
+    }
+
+    FileDialog { id: openDialog; title: "Open image"; fileMode: FileDialog.OpenFiles; nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.tif *.tiff *.svg *.heic *.avif *.jxl)", "All files (*)"]; onAccepted: selectedFiles.length === 1 ? viewer.open(selectedFile) : viewer.openMany(selectedFiles) }
+    FileDialog { id: saveDialog; title: "Save transformed copy"; fileMode: FileDialog.SaveFile; currentFile: viewer.hasImage ? "file:///" + viewer.currentPath.replace(/\.[^.]+$/, "-edited.png") : ""; nameFilters: ["PNG image (*.png)", "JPEG image (*.jpg)", "WebP image (*.webp)"]; onAccepted: viewer.saveAs(selectedFile) }
+    MessageDialog { id: trashDialog; title: "Move to Trash?"; text: viewer.displayName; buttons: MessageDialog.Ok | MessageDialog.Cancel; onAccepted: viewer.moveToTrash() }
+    MessageDialog { id: overwriteDialog; title: "Save changes?"; text: "Replace " + viewer.displayName + " atomically? A copy of its metadata will be retained."; buttons: MessageDialog.Save | MessageDialog.Cancel; onAccepted: viewer.saveOverwrite() }
+    Dialog {
+        id: discardDialog; title: ""; modal: true; anchors.centerIn: parent; padding: 18
+        background: Rectangle { color: theme.mantle; radius: 10; border.color: theme.elevated }
+        contentItem: ColumnLayout {
+            spacing: 16
+            Label { text: "Discard edits?"; color: theme.text; font.pixelSize: 17; font.bold: true }
+            Label { text: "Return to the original image?"; color: theme.muted }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight; spacing: 8
+                ModeTab { text: "Cancel"; onClicked: discardDialog.close() }
+                ModeTab { text: "Discard"; selected: true; onClicked: { viewer.discardEdits(); discardDialog.close() } }
+            }
+        }
+    }
+    MessageDialog { id: errorDialog; title: "HyprMV"; buttons: MessageDialog.Ok }
+
+    Dialog {
+        id: appearanceDialog
+        title: ""
+        modal: true; anchors.centerIn: parent
+        padding: 20
+        background: Rectangle { color: theme.mantle; radius: 12; border.color: theme.elevated }
+        contentItem: ColumnLayout {
+            spacing: 16
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Appearance"; color: theme.text; font.pixelSize: 18; font.bold: true }
+                Item { Layout.fillWidth: true }
+                HyprToolButton { iconName: "window-close"; tip: "Close"; implicitWidth: 30; implicitHeight: 30; onClicked: appearanceDialog.close() }
+            }
+            GridLayout {
+                columns: 2; rowSpacing: 14; columnSpacing: 20
+                Label { text: "Color theme"; color: theme.text }
+                ThemeComboBox {
+                    id: themePicker; Layout.preferredWidth: 240
+                    baseColor: theme.base; surfaceColor: theme.surface; hoverColor: theme.elevated; textColor: theme.text; accentColor: theme.accent
+                    model: ["Monokai Pro", "Catppuccin Mocha", "Nord", "Dracula", "Gruvbox Dark"]
+                    Component.onCompleted: currentIndex = Math.max(0, find(viewer.themeName))
+                    onActivated: viewer.themeName = currentText
+                }
+                Label { text: "Transparency"; color: theme.text }
+                RowLayout {
+                    ThemeSlider {
+                        from: 0.55; to: 1.0; stepSize: 0.01
+                        trackColor: theme.elevated; accentColor: theme.accent
+                        value: viewer.windowOpacity; Layout.preferredWidth: 185
+                        onMoved: viewer.windowOpacity = value
+                    }
+                    Label { text: Math.round(viewer.windowOpacity * 100) + "%"; color: theme.muted; Layout.preferredWidth: 42 }
+                }
+                Label { text: "Icon pack"; color: theme.text }
+                ThemeComboBox {
+                    id: iconPicker; Layout.preferredWidth: 240
+                    baseColor: theme.base; surfaceColor: theme.surface; hoverColor: theme.elevated; textColor: theme.text; accentColor: theme.accent
+                    model: viewer.iconThemes
+                    Component.onCompleted: currentIndex = Math.max(0, find(viewer.iconTheme))
+                    onActivated: viewer.iconTheme = currentText
+                }
+            }
+            Label {
+                text: "Uses installed freedesktop icon themes. Changes are saved automatically."
+                color: theme.muted; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.preferredWidth: 390
+            }
+        }
+    }
+
+    Dialog {
+        id: resizeDialog; title: ""; modal: true; anchors.centerIn: parent; padding: 18
+        onOpened: { resizeW.value = viewer.imageWidth; resizeH.value = viewer.imageHeight }
+        background: Rectangle { color: theme.mantle; radius: 10; border.color: theme.elevated }
+        contentItem: ColumnLayout {
+            spacing: 16
+            Label { text: "Resize image"; color: theme.text; font.pixelSize: 17; font.bold: true }
+            GridLayout {
+                columns: 2; rowSpacing: 10; columnSpacing: 16
+                Label { text: "Width"; color: theme.text }
+                CropSpinBox { id: resizeW; from: 1; to: 50000; implicitWidth: 120; baseColor: theme.base; surfaceColor: theme.surface; textColor: theme.text; accentColor: theme.accent }
+                Label { text: "Height"; color: theme.text }
+                CropSpinBox { id: resizeH; from: 1; to: 50000; implicitWidth: 120; baseColor: theme.base; surfaceColor: theme.surface; textColor: theme.text; accentColor: theme.accent }
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight; spacing: 8
+                ModeTab { text: "Cancel"; onClicked: resizeDialog.close() }
+                ModeTab { text: "Resize"; selected: true; onClicked: { if (viewer.resizeImage(resizeW.value, resizeH.value)) resizeDialog.close() } }
+            }
+        }
+    }
+
+    Dialog {
+        id: adjustDialog; title: ""; modal: true; anchors.centerIn: parent; padding: 18
+        onOpened: { brightnessSlider.value = 0; contrastSlider.value = 0; saturationSlider.value = 0 }
+        background: Rectangle { color: theme.mantle; radius: 10; border.color: theme.elevated }
+        contentItem: ColumnLayout {
+            spacing: 16
+            Label { text: "Adjust color"; color: theme.text; font.pixelSize: 17; font.bold: true }
+            GridLayout {
+                columns: 3; rowSpacing: 12; columnSpacing: 12
+                Label { text: "Brightness"; color: theme.text }
+                ThemeSlider { id: brightnessSlider; from: -100; to: 100; Layout.preferredWidth: 240; trackColor: theme.elevated; accentColor: theme.accent }
+                Label { text: Math.round(brightnessSlider.value); color: theme.muted; Layout.preferredWidth: 30 }
+                Label { text: "Contrast"; color: theme.text }
+                ThemeSlider { id: contrastSlider; from: -100; to: 100; Layout.preferredWidth: 240; trackColor: theme.elevated; accentColor: theme.accent }
+                Label { text: Math.round(contrastSlider.value); color: theme.muted; Layout.preferredWidth: 30 }
+                Label { text: "Saturation"; color: theme.text }
+                ThemeSlider { id: saturationSlider; from: -100; to: 100; Layout.preferredWidth: 240; trackColor: theme.elevated; accentColor: theme.accent }
+                Label { text: Math.round(saturationSlider.value); color: theme.muted; Layout.preferredWidth: 30 }
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight; spacing: 8
+                ModeTab { text: "Cancel"; onClicked: adjustDialog.close() }
+                ModeTab { text: "Apply"; selected: true; onClicked: { if (viewer.adjust(Math.round(brightnessSlider.value), Math.round(contrastSlider.value), Math.round(saturationSlider.value))) adjustDialog.close() } }
+            }
+        }
+    }
+}
+
