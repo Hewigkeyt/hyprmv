@@ -140,13 +140,12 @@ QString ViewerController::statusText() const
         .arg(m_index + 1).arg(m_files.size());
 }
 
-QVariantList ViewerController::metadata() const
+static QVariantList readMetadata(const QString &path, const QSize &editedSize)
 {
     QVariantList rows;
-    if (!hasImage()) return rows;
-    const QFileInfo info(currentPath());
-    QImageReader reader(currentPath());
-    const QSize size = !m_workingImage.isNull() ? m_workingImage.size() : reader.size();
+    const QFileInfo info(path);
+    QImageReader reader(path);
+    const QSize size = editedSize.isValid() ? editedSize : reader.size();
     auto add = [&rows](const QString &label, const QString &value) {
         rows.append(QVariantMap{{"label", label}, {"value", value}});
     };
@@ -162,7 +161,7 @@ QVariantList ViewerController::metadata() const
     if (!exiftool.isEmpty()) {
         QProcess process;
         process.start(exiftool, {QStringLiteral("-j"), QStringLiteral("-G1"),
-            QStringLiteral("-a"), QStringLiteral("-s"), currentPath()});
+            QStringLiteral("-a"), QStringLiteral("-s"), path});
         if (process.waitForFinished(3000)) {
             const QJsonArray result = QJsonDocument::fromJson(process.readAllStandardOutput()).array();
             if (!result.isEmpty()) {
@@ -181,6 +180,25 @@ QVariantList ViewerController::metadata() const
         }
     }
     return rows;
+}
+
+void ViewerController::requestMetadata()
+{
+    const auto request = ++m_metadataRequest;
+    m_metadata.clear();
+    emit metadataChanged();
+    const auto path = currentPath();
+    if (path.isEmpty()) return;
+    const auto size = m_workingImage.size();
+    auto *watcher = new QFutureWatcher<QVariantList>(this);
+    connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [this, watcher, request, path] {
+        if (request == m_metadataRequest && path == currentPath()) {
+            m_metadata = watcher->result();
+            emit metadataChanged();
+        }
+        watcher->deleteLater();
+    });
+    watcher->setFuture(QtConcurrent::run([path, size] { return readMetadata(path, size); }));
 }
 
 void ViewerController::loadDirectory(const QString &path, const QString &preferred)
@@ -341,10 +359,13 @@ void ViewerController::openMany(const QStringList &paths)
     ++m_directoryRequest;
     m_files = result;
     m_index = 0;
+    m_browseMode = false;
     m_workingImage = {}; m_undo.clear(); m_redo.clear(); m_dirty = false;
     resetTransform();
     emit filesChanged();
     emit currentChanged();
+    emit editStateChanged();
+    emit browseChanged();
 }
 
 void ViewerController::setCurrentIndex(int index)
@@ -371,6 +392,7 @@ bool ViewerController::ensureWorkingImage()
     QImageReader reader(currentPath());
     reader.setAutoTransform(true);
     m_workingImage = reader.read();
+    m_originalImageKey = m_workingImage.cacheKey();
     if (m_workingImage.isNull()) {
         emit error(reader.errorString());
         return false;
@@ -450,7 +472,7 @@ void ViewerController::undo()
     if (m_undo.isEmpty() || !ensureWorkingImage()) return;
     m_redo.append(m_workingImage);
     m_workingImage = m_undo.takeLast();
-    m_dirty = !m_undo.isEmpty();
+    m_dirty = m_workingImage.cacheKey() != m_originalImageKey;
     if (m_dirty) updatePreview();
     else { ++m_previewRevision; emit editStateChanged(); emit currentChanged(); }
 }
@@ -505,19 +527,36 @@ bool ViewerController::writeImage(const QString &destination, bool atomicReplace
     QImageWriter writer(temporaryPath);
     writer.setQuality(95);
     if (!writer.write(image)) { emit error(writer.errorString()); return false; }
-    if (QStandardPaths::findExecutable(QStringLiteral("exiftool")).isEmpty() == false) {
+    const auto exiftool = QStandardPaths::findExecutable(QStringLiteral("exiftool"));
+    if (!exiftool.isEmpty()) {
         QProcess metadata;
-        metadata.start(QStringLiteral("exiftool"), {QStringLiteral("-TagsFromFile"), currentPath(), QStringLiteral("-all:all"), QStringLiteral("-overwrite_original"), temporaryPath});
-        metadata.waitForFinished(15000);
+        metadata.start(exiftool, {"-TagsFromFile", currentPath(), "-all:all",
+            "--Orientation", "--ImageWidth", "--ImageHeight", "--ExifImageWidth",
+            "--ExifImageHeight", "--PixelXDimension", "--PixelYDimension",
+            "--ThumbnailImage", "--PreviewImage", "-overwrite_original", temporaryPath});
+        if (!metadata.waitForFinished(15000) || metadata.exitStatus() != QProcess::NormalExit
+            || metadata.exitCode() != 0) {
+            emit error(QStringLiteral("Could not copy image metadata. The destination was left untouched. %1")
+                .arg(QString::fromLocal8Bit(metadata.readAllStandardError()).trimmed()));
+            return false;
+        }
     }
     QSaveFile output(destination);
     QFile input(temporaryPath);
-    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)
-        || output.write(input.readAll()) < 0 || !output.commit()) {
+    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) {
+        emit error(QStringLiteral("Could not open save files for %1").arg(destination));
+        return false;
+    }
+    const auto encoded = input.readAll();
+    if (input.error() != QFileDevice::NoError || encoded.isEmpty()
+        || output.write(encoded) != encoded.size() || !output.commit()) {
         emit error(QStringLiteral("Could not atomically save %1").arg(destination));
         return false;
     }
-    open(destination);
+    if (atomicReplace)
+        discardEdits();
+    else
+        open(destination);
     return true;
 }
 

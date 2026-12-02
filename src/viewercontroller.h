@@ -15,7 +15,7 @@ class ViewerController final : public QObject
     Q_PROPERTY(QString currentUrl READ currentUrl NOTIFY currentChanged)
     Q_PROPERTY(QString displayName READ displayName NOTIFY currentChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY currentChanged)
-    Q_PROPERTY(QVariantList metadata READ metadata NOTIFY currentChanged)
+    Q_PROPERTY(QVariantList metadata READ metadata NOTIFY metadataChanged)
     Q_PROPERTY(int rotation READ rotation NOTIFY transformChanged)
     Q_PROPERTY(bool mirrored READ mirrored NOTIFY transformChanged)
     Q_PROPERTY(bool hasImage READ hasImage NOTIFY currentChanged)
@@ -43,7 +43,8 @@ public:
     QString currentUrl() const;
     QString displayName() const;
     QString statusText() const;
-    QVariantList metadata() const;
+    QVariantList metadata() const { return m_metadata; }
+    Q_INVOKABLE void requestMetadata();
     int rotation() const { return m_rotation; }
     bool mirrored() const { return m_mirrored; }
     bool hasImage() const { return m_index >= 0 && m_index < m_files.size(); }
@@ -100,6 +101,7 @@ signals:
     void browseChanged();
     void imageCollectionOpening();
     void appearanceChanged();
+    void metadataChanged();
     void error(const QString &message);
 
 private:
@@ -113,10 +115,13 @@ private:
 
     QStringList m_files;
     quint64 m_directoryRequest = 0;
+    quint64 m_metadataRequest = 0;
+    QVariantList m_metadata;
     int m_index = -1;
     int m_rotation = 0;
     bool m_mirrored = false;
     QImage m_workingImage;
+    qint64 m_originalImageKey = 0;
     QVector<QImage> m_undo;
     QVector<QImage> m_redo;
     QString m_previewPath;

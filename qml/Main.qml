@@ -34,6 +34,35 @@ ApplicationWindow {
     property bool cropMode: false
     property string lastImageUrl: ""
     property bool filmstripReady: false
+    readonly property bool hasUnsavedEdits: viewer.dirty || viewer.rotation !== 0 || viewer.mirrored
+    property var pendingNavigation: null
+    property bool closingAfterConfirmation: false
+
+    function protectEdits(action) {
+        if (!hasUnsavedEdits) {
+            action()
+            return
+        }
+        pendingNavigation = action
+        unsavedDialog.open()
+    }
+
+    function continueNavigation() {
+        const action = pendingNavigation
+        pendingNavigation = null
+        unsavedDialog.close()
+        if (action) action()
+    }
+
+    onClosing: function(event) {
+        if (!closingAfterConfirmation && hasUnsavedEdits) {
+            event.accepted = false
+            protectEdits(function() {
+                closingAfterConfirmation = true
+                root.close()
+            })
+        }
+    }
     property bool cropAspectLocked: false
     property real cropAspect: 1.0
 
@@ -63,6 +92,7 @@ ApplicationWindow {
         target: viewer
         function onImageCollectionOpening() { root.filmstripReady = false }
         function onCurrentChanged() {
+            if (infoList.visible) viewer.requestMetadata()
             if (root.lastImageUrl !== viewer.currentUrl) {
                 root.lastImageUrl = viewer.currentUrl
                 root.resetView()
@@ -77,9 +107,9 @@ ApplicationWindow {
         }
     }
 
-    Shortcut { sequence: "Left"; enabled: !viewer.browseMode; onActivated: viewer.previous() }
-    Shortcut { sequence: "Right"; enabled: !viewer.browseMode; onActivated: viewer.next() }
-    Shortcut { sequence: "Space"; enabled: !viewer.browseMode; onActivated: viewer.next() }
+    Shortcut { sequence: "Left"; enabled: !viewer.browseMode; onActivated: root.protectEdits(() => viewer.previous()) }
+    Shortcut { sequence: "Right"; enabled: !viewer.browseMode; onActivated: root.protectEdits(() => viewer.next()) }
+    Shortcut { sequence: "Space"; enabled: !viewer.browseMode; onActivated: root.protectEdits(() => viewer.next()) }
     Shortcut { sequence: "F11"; onActivated: root.toggleFullscreen() }
     Shortcut { sequence: "Escape"; onActivated: root.visibility === Window.FullScreen ? root.toggleFullscreen() : root.close() }
     Shortcut { sequence: "Ctrl+O"; onActivated: openDialog.open() }
@@ -94,7 +124,7 @@ ApplicationWindow {
     Shortcut { sequence: "I"; onActivated: root.sidePanel = root.sidePanel === "info" ? "" : "info" }
     Shortcut { sequence: "Ctrl+Z"; onActivated: viewer.undo() }
     Shortcut { sequence: "Ctrl+Shift+Z"; onActivated: viewer.redo() }
-    Shortcut { sequence: "Ctrl+S"; onActivated: if (viewer.dirty) overwriteDialog.open() }
+    Shortcut { sequence: "Ctrl+S"; onActivated: if (root.hasUnsavedEdits) overwriteDialog.open() }
 
     background: Rectangle { color: root.translucent(theme.base); radius: root.visibility === Window.FullScreen ? 0 : 12; border.color: theme.elevated }
 
@@ -107,8 +137,8 @@ ApplicationWindow {
             DragHandler { target: null; onActiveChanged: if (active) root.startSystemMove() }
             RowLayout {
                 anchors.fill: parent; anchors.margins: 7; spacing: 3
-                HyprToolButton { iconName: viewer.browseMode ? "go-up" : "go-previous"; tip: viewer.browseMode ? "Parent folder" : "Previous (Left)"; enabled: viewer.browseMode || viewer.hasImage; onClicked: viewer.browseMode ? viewer.browseUp() : viewer.previous() }
-                HyprToolButton { iconName: viewer.browseMode ? "go-home" : "go-next"; tip: viewer.browseMode ? "Pictures" : "Next (Right)"; enabled: viewer.browseMode || viewer.hasImage; onClicked: viewer.browseMode ? viewer.openBrowse("") : viewer.next() }
+                HyprToolButton { iconName: viewer.browseMode ? "go-up" : "go-previous"; tip: viewer.browseMode ? "Parent folder" : "Previous (Left)"; enabled: viewer.browseMode || viewer.hasImage; onClicked: viewer.browseMode ? viewer.browseUp() : root.protectEdits(() => viewer.previous()) }
+                HyprToolButton { iconName: viewer.browseMode ? "go-home" : "go-next"; tip: viewer.browseMode ? "Pictures" : "Next (Right)"; enabled: viewer.browseMode || viewer.hasImage; onClicked: viewer.browseMode ? viewer.openBrowse("") : root.protectEdits(() => viewer.next()) }
                 Rectangle {
                     Layout.preferredWidth: modeRow.implicitWidth + 6
                     Layout.preferredHeight: 38
@@ -117,7 +147,7 @@ ApplicationWindow {
                         id: modeRow; anchors.centerIn: parent; spacing: 2
                         ModeTab {
                             text: "Browse"; selected: viewer.browseMode
-                            onClicked: viewer.returnToBrowse()
+                            onClicked: if (!viewer.browseMode) root.protectEdits(() => viewer.returnToBrowse())
                         }
                         ModeTab {
                             text: "View"; selected: !viewer.browseMode
@@ -128,7 +158,7 @@ ApplicationWindow {
                 }
                 Item { Layout.fillWidth: true }
                 Label { text: viewer.browseMode ? viewer.browsePath : viewer.displayName; color: theme.text; elide: Text.ElideMiddle; Layout.maximumWidth: 430 }
-                Label { visible: viewer.dirty; text: "edited"; color: theme.accent; font.pixelSize: 11 }
+                Label { visible: root.hasUnsavedEdits; text: "edited"; color: theme.accent; font.pixelSize: 11 }
                 Item { Layout.fillWidth: true }
                 HyprToolButton { iconName: "document-properties"; tip: "Information (I)"; enabled: !viewer.browseMode; checkable: true; checked: root.sidePanel === "info"; onClicked: root.sidePanel = root.sidePanel === "info" ? "" : "info" }
                 HyprToolButton { iconName: "applications-system"; tip: "Tools"; enabled: !viewer.browseMode; checkable: true; checked: root.sidePanel === "tools"; onClicked: root.sidePanel = root.sidePanel === "tools" ? "" : "tools" }
@@ -149,8 +179,8 @@ ApplicationWindow {
                     anchors.fill: parent
                     onDropped: drop => {
                         if (!drop.hasUrls) return
-                        if (drop.urls.length === 1) viewer.open(drop.urls[0])
-                        else viewer.openMany(drop.urls)
+                        const urls = Array.from(drop.urls)
+                        root.protectEdits(() => urls.length === 1 ? viewer.open(urls[0]) : viewer.openMany(urls))
                     }
                 }
                 GridView {
@@ -404,7 +434,9 @@ ApplicationWindow {
                         HyprToolButton { iconName: "window-close"; tip: "Close panel"; implicitWidth: 30; implicitHeight: 30; onClicked: root.sidePanel = "" }
                     }
                     ListView {
+                        id: infoList
                         visible: root.sidePanel === "info"
+                        onVisibleChanged: if (visible) viewer.requestMetadata()
                         Layout.fillWidth: true; Layout.fillHeight: true; clip: true; model: visible ? viewer.metadata : []
                         delegate: Column { required property var modelData; width: ListView.view.width; spacing: 3
                             Label { text: modelData.label; color: theme.muted; font.pixelSize: 11 }
@@ -437,9 +469,9 @@ ApplicationWindow {
                             }
                             Item { Layout.fillWidth: true; Layout.preferredHeight: 8 }
                             Label { text: "File"; color: theme.muted; font.bold: true }
-                            PanelButton { Layout.fillWidth: true; iconName: "document-save"; text: "Save changes"; enabled: viewer.dirty; onClicked: overwriteDialog.open() }
+                            PanelButton { Layout.fillWidth: true; iconName: "document-save"; text: "Save changes"; enabled: root.hasUnsavedEdits; onClicked: overwriteDialog.open() }
                             PanelButton { Layout.fillWidth: true; iconName: "document-save-as"; text: "Save a copy…"; enabled: viewer.hasImage; onClicked: saveDialog.open() }
-                            PanelButton { Layout.fillWidth: true; iconName: "edit-clear"; text: "Discard edits"; enabled: viewer.dirty; onClicked: discardDialog.open() }
+                            PanelButton { Layout.fillWidth: true; iconName: "edit-clear"; text: "Discard edits"; enabled: root.hasUnsavedEdits; onClicked: discardDialog.open() }
                         }
                     }
                 }
@@ -483,7 +515,14 @@ ApplicationWindow {
                     required property int index; width: 88; height: 88; radius: 8
                     color: index === viewer.currentIndex ? theme.accent : theme.elevated
                     Image { anchors.fill: parent; anchors.margins: 3; source: viewer.thumbnailUrl(index); asynchronous: true; fillMode: Image.PreserveAspectCrop; sourceSize.width: 180; sourceSize.height: 180 }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: viewer.setCurrentIndex(index) }
+                    MouseArea {
+                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            const target = index
+                            if (target !== viewer.currentIndex)
+                                root.protectEdits(() => viewer.setCurrentIndex(target))
+                        }
+                    }
                 }
             }
         }
@@ -509,10 +548,33 @@ ApplicationWindow {
         }
     }
 
-    FileDialog { id: openDialog; title: "Open image"; fileMode: FileDialog.OpenFiles; nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.tif *.tiff *.svg *.heic *.avif *.jxl)", "All files (*)"]; onAccepted: selectedFiles.length === 1 ? viewer.open(selectedFile) : viewer.openMany(selectedFiles) }
+    FileDialog {
+        id: openDialog; title: "Open image"; fileMode: FileDialog.OpenFiles
+        nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.tif *.tiff *.svg *.heic *.avif *.jxl)", "All files (*)"]
+        onAccepted: {
+            const urls = Array.from(selectedFiles)
+            root.protectEdits(() => urls.length === 1 ? viewer.open(urls[0]) : viewer.openMany(urls))
+        }
+    }
+    Dialog {
+        id: unsavedDialog
+        modal: true; anchors.centerIn: parent; padding: 18
+        onClosed: root.pendingNavigation = null
+        background: Rectangle { color: theme.mantle; radius: 10; border.color: theme.elevated }
+        contentItem: ColumnLayout {
+            spacing: 16
+            Label { text: "Save changes before leaving?"; color: theme.text; font.bold: true }
+            Label { text: "Save replaces the original file."; color: theme.muted }
+            RowLayout {
+                ModeTab { text: "Cancel"; onClicked: unsavedDialog.close() }
+                ModeTab { text: "Discard"; onClicked: { viewer.discardEdits(); root.continueNavigation() } }
+                ModeTab { text: "Save"; selected: true; onClicked: { if (viewer.saveOverwrite()) root.continueNavigation() } }
+            }
+        }
+    }
     FileDialog { id: saveDialog; title: "Save transformed copy"; fileMode: FileDialog.SaveFile; currentFile: viewer.hasImage ? "file:///" + viewer.currentPath.replace(/\.[^.]+$/, "-edited.png") : ""; nameFilters: ["PNG image (*.png)", "JPEG image (*.jpg)", "WebP image (*.webp)"]; onAccepted: viewer.saveAs(selectedFile) }
-    MessageDialog { id: trashDialog; title: "Move to Trash?"; text: viewer.displayName; buttons: MessageDialog.Ok | MessageDialog.Cancel; onAccepted: viewer.moveToTrash() }
-    MessageDialog { id: overwriteDialog; title: "Save changes?"; text: "Replace " + viewer.displayName + " atomically? A copy of its metadata will be retained."; buttons: MessageDialog.Save | MessageDialog.Cancel; onAccepted: viewer.saveOverwrite() }
+    MessageDialog { id: trashDialog; title: "Move to Trash?"; text: root.hasUnsavedEdits ? viewer.displayName + "\nUnsaved edits will be discarded." : viewer.displayName; buttons: MessageDialog.Ok | MessageDialog.Cancel; onAccepted: viewer.moveToTrash() }
+    MessageDialog { id: overwriteDialog; title: "Save changes?"; text: "Replace " + viewer.displayName + "? Supported metadata is copied when ExifTool is available."; buttons: MessageDialog.Ok | MessageDialog.Cancel; onAccepted: viewer.saveOverwrite() }
     Dialog {
         id: discardDialog; title: ""; modal: true; anchors.centerIn: parent; padding: 18
         background: Rectangle { color: theme.mantle; radius: 10; border.color: theme.elevated }
