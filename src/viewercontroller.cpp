@@ -1,4 +1,6 @@
 #include "viewercontroller.h"
+#include <QCollator>
+#include <algorithm>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
 
@@ -201,6 +203,21 @@ void ViewerController::requestMetadata()
     watcher->setFuture(QtConcurrent::run([path, size] { return readMetadata(path, size); }));
 }
 
+static QFileInfoList naturallySortedEntries(const QDir &directory, QDir::Filters filters)
+{
+    auto entries = directory.entryInfoList(filters, QDir::Unsorted);
+    const QLocale locale;
+    QCollator collator(locale.language() == QLocale::C ? QLocale(QLocale::English) : locale);
+    collator.setNumericMode(true);
+    collator.setCaseSensitivity(Qt::CaseInsensitive);
+    std::sort(entries.begin(), entries.end(), [&collator](const QFileInfo &a, const QFileInfo &b) {
+        if (a.isDir() != b.isDir()) return a.isDir();
+        const int order = collator.compare(a.fileName(), b.fileName());
+        return order == 0 ? a.fileName() < b.fileName() : order < 0;
+    });
+    return entries;
+}
+
 void ViewerController::loadDirectory(const QString &path, const QString &preferred)
 {
     emit imageCollectionOpening();
@@ -209,7 +226,6 @@ void ViewerController::loadDirectory(const QString &path, const QString &preferr
     if (!preferred.isEmpty()) {
         m_files = {preferred};
         m_index = 0;
-        m_browsePath = path;
         m_browseMode = false;
         m_workingImage = {};
         m_undo.clear();
@@ -237,23 +253,21 @@ void ViewerController::loadDirectory(const QString &path, const QString &preferr
         });
         watcher->setFuture(QtConcurrent::run([path] {
             QStringList siblings;
-            const auto entries = QDir(path).entryList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
-            const QDir directory(path);
-            for (const auto &name : entries) {
-                if (isImage(name))
-                    siblings.append(directory.absoluteFilePath(name));
+            const auto entries = naturallySortedEntries(QDir(path), QDir::Files | QDir::Readable);
+            for (const auto &entry : entries) {
+                if (isImage(entry.fileName()))
+                    siblings.append(entry.absoluteFilePath());
             }
             return siblings;
         }));
         return;
     }
     QDir dir(path);
-    const QFileInfoList entries = dir.entryInfoList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
+    const auto entries = naturallySortedEntries(dir, QDir::Files | QDir::Readable);
     QStringList result;
     for (const QFileInfo &entry : entries)
         if (isImage(entry.absoluteFilePath())) result << entry.absoluteFilePath();
     m_files = result;
-    m_browsePath = dir.absolutePath();
     m_index = m_files.isEmpty() ? -1 : 0;
     m_browseMode = false;
     m_workingImage = {}; m_undo.clear(); m_redo.clear(); m_dirty = false;
@@ -276,27 +290,51 @@ void ViewerController::openBrowse(const QString &requestedPath)
         emit error(QStringLiteral("Cannot browse folder: %1").arg(path));
         return;
     }
-    QDir directory(target.absoluteFilePath());
-    const QFileInfoList entries = directory.entryInfoList(
-        QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Readable,
-        QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
-    QVariantList visible;
-    bool hasImages = false;
-    for (const QFileInfo &entry : entries) {
-        if (!entry.isDir() && !isImage(entry.absoluteFilePath())) continue;
-        if (!entry.isDir()) hasImages = true;
-        visible.append(QVariantMap{
-            {QStringLiteral("name"), entry.fileName()},
-            {QStringLiteral("path"), entry.absoluteFilePath()},
-            {QStringLiteral("url"), entry.isDir() ? QString() : QUrl::fromLocalFile(entry.absoluteFilePath()).toString()},
-            {QStringLiteral("isDir"), entry.isDir()}});
+    const auto folder = target.absoluteFilePath();
+    const auto modified = target.lastModified();
+    if (folder == m_browsePath && !m_browseLoading && modified.isValid() && modified == m_browseModified) {
+        m_browseMode = true;
+        ++m_directoryRequest;
+        emit browseChanged();
+        return;
     }
-    m_browsePath = directory.absolutePath();
-    m_browseEntries = visible;
-    m_browseHasImages = hasImages;
+    m_browsePath = folder;
+    m_browseEntries.clear();
+    m_browseHasImages = false;
     m_browseMode = true;
-    ++m_directoryRequest;
+    m_browseLoading = true;
+    const auto request = ++m_directoryRequest;
     emit browseChanged();
+    emit browseEntriesChanged();
+    using BrowseResult = std::pair<QVariantList, bool>;
+    auto *watcher = new QFutureWatcher<BrowseResult>(this);
+    connect(watcher, &QFutureWatcher<BrowseResult>::finished, this, [this, watcher, request, modified] {
+        watcher->deleteLater();
+        if (request != m_directoryRequest || !m_browseMode) return;
+        const auto result = watcher->result();
+        m_browseEntries = result.first;
+        m_browseHasImages = result.second;
+        m_browseLoading = false;
+        m_browseModified = modified;
+        emit browseEntriesChanged();
+        emit browseChanged();
+    });
+    watcher->setFuture(QtConcurrent::run([directory = QDir(m_browsePath)] {
+        const auto entries = naturallySortedEntries(directory,
+            QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Readable);
+        BrowseResult result{};
+        for (const auto &entry : entries) {
+            const bool folder = entry.isDir();
+            if (!folder && !isImage(entry.fileName())) continue;
+            result.second |= !folder;
+            result.first.append(QVariantMap{
+                {QStringLiteral("name"), entry.fileName()},
+                {QStringLiteral("path"), entry.absoluteFilePath()},
+                {QStringLiteral("url"), folder ? QString() : QUrl::fromLocalFile(entry.absoluteFilePath()).toString()},
+                {QStringLiteral("isDir"), folder}});
+        }
+        return result;
+    }));
 }
 
 void ViewerController::browseUp()
@@ -311,19 +349,39 @@ void ViewerController::activateBrowseEntry(int index)
     if (index < 0 || index >= m_browseEntries.size()) return;
     const QVariantMap entry = m_browseEntries.at(index).toMap();
     if (entry.value(QStringLiteral("isDir")).toBool()) openBrowse(entry.value(QStringLiteral("path")).toString());
-    else open(entry.value(QStringLiteral("path")).toString());
+    else openBrowseImage(entry.value(QStringLiteral("path")).toString());
+}
+
+void ViewerController::openBrowseImage(const QString &path)
+{
+    if (!m_browseMode || !m_browseHasImages) return;
+    QStringList files;
+    for (const QVariant &value : std::as_const(m_browseEntries)) {
+        const QVariantMap entry = value.toMap();
+        if (!entry.value(QStringLiteral("isDir")).toBool())
+            files.append(entry.value(QStringLiteral("path")).toString());
+    }
+    const QString preferred = path.isEmpty() ? currentPath() : path;
+    auto index = files.indexOf(preferred);
+    if (index < 0) index = 0;
+    const bool sameImage = currentPath() == files.at(index);
+    const bool collectionChanged = m_files != files;
+    if (collectionChanged && !sameImage) emit imageCollectionOpening();
+    m_browseMode = false;
+    if (collectionChanged) {
+        m_files = files;
+        m_index = -1;
+        if (sameImage) m_index = index;
+        emit filesChanged();
+    }
+    if (!sameImage) setCurrentIndex(index);
+    else emit currentChanged();
+    emit browseChanged();
 }
 
 void ViewerController::viewBrowseFolder()
 {
-    if (!m_browseMode || !m_browseHasImages) return;
-    for (const QVariant &value : std::as_const(m_browseEntries)) {
-        const QVariantMap entry = value.toMap();
-        if (!entry.value(QStringLiteral("isDir")).toBool()) {
-            open(entry.value(QStringLiteral("path")).toString());
-            return;
-        }
-    }
+    openBrowseImage({});
 }
 
 void ViewerController::returnToBrowse()
@@ -661,5 +719,16 @@ void ViewerController::revealInHyprfm()
 QString ViewerController::thumbnailUrl(int index) const
 {
     return index >= 0 && index < m_files.size() ? QUrl::fromLocalFile(m_files.at(index)).toString() : QString();
+}
+
+QString ViewerController::nextPreloadUrl() const
+{
+    if (!hasImage() || m_files.size() < 2 || m_browseMode || m_dirty) return {};
+    const auto &path = m_files.at((m_index + 1) % m_files.size());
+    const auto format = QFileInfo(path).suffix().toLower();
+    if (format != "jpg" && format != "jpeg" && format != "png" && format != "webp") return {};
+    const auto size = QImageReader(path).size();
+    if (!size.isValid() || qint64(size.width()) * size.height() > 12'000'000) return {};
+    return QUrl::fromLocalFile(path).toString() + QStringLiteral("?v=%1").arg(m_previewRevision);
 }
 

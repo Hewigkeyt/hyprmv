@@ -71,6 +71,16 @@ ApplicationWindow {
     property bool filmstripReady: false
     readonly property bool gifSelected: viewer.hasImage && /\.gif$/i.test(viewer.currentPath)
     property bool gifPaused: false
+    property string lastBrowsePath: ""
+
+    Timer {
+        id: neighborDelay
+        interval: 450
+        onTriggered: {
+            if (!viewer.browseMode && imageItem.status === Image.Ready)
+                neighborImage.source = viewer.nextPreloadUrl()
+        }
+    }
     readonly property bool hasUnsavedEdits: viewer.dirty || viewer.rotation !== 0 || viewer.mirrored
     property var pendingNavigation: null
     property bool closingAfterConfirmation: false
@@ -145,6 +155,9 @@ ApplicationWindow {
                 root.continueNavigation()
         }
         function onImageCollectionOpening() { root.filmstripReady = false }
+        function onFilesChanged() {
+            if (imageItem.status === Image.Ready) neighborDelay.restart()
+        }
         function onCurrentChanged() {
             root.colorAdjusting = false
             if (infoList.visible) viewer.requestMetadata()
@@ -158,8 +171,15 @@ ApplicationWindow {
         function onError(message) { errorDialog.text = message; errorDialog.open() }
         function onBrowseChanged() {
             if (viewer.browseMode) {
-                browser.currentIndex = browser.count > 0 ? 0 : -1
-                browser.forceActiveFocus()
+                neighborDelay.stop()
+                neighborImage.source = ""
+                if (root.lastBrowsePath !== viewer.browsePath) {
+                    root.lastBrowsePath = viewer.browsePath
+                    browseFilter.clear()
+                }
+                if (!browseFilter.activeFocus) browser.forceActiveFocus()
+            } else if (imageItem.status === Image.Ready) {
+                neighborDelay.restart()
             }
         }
     }
@@ -265,12 +285,34 @@ ApplicationWindow {
                         root.protectEdits(() => urls.length === 1 ? viewer.open(urls[0]) : viewer.openMany(urls))
                     }
                 }
+                TextField {
+                    id: browseFilter
+                    visible: viewer.browseMode
+                    anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+                    anchors.margins: 18
+                    placeholderText: "Filter files and folders"
+                    placeholderTextColor: theme.muted
+                    color: theme.text; selectionColor: theme.accent
+                    background: Rectangle { radius: 8; color: theme.mantle; border.color: theme.elevated }
+                    onAccepted: browser.forceActiveFocus()
+                    Keys.onDownPressed: browser.forceActiveFocus()
+                }
                 GridView {
                     id: browser
-                    anchors.fill: parent; anchors.margins: 18
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    anchors.top: browseFilter.bottom; anchors.margins: 18
                     visible: viewer.browseMode; clip: true
                     cellWidth: 152; cellHeight: 142
-                    model: viewer.browseEntries
+                    model: {
+                        const entries = viewer.browseEntries
+                        const query = browseFilter.text.trim().toLowerCase()
+                        return query ? entries.filter(entry => entry.name.toLowerCase().includes(query)) : entries
+                    }
+                    function openEntry(entry) {
+                        if (entry.isDir) viewer.openBrowse(entry.path)
+                        else viewer.openBrowseImage(entry.path)
+                    }
+                    onModelChanged: currentIndex = count > 0 ? 0 : -1
                     keyNavigationEnabled: true
                     activeFocusOnTab: true
                     highlightMoveDuration: 100
@@ -279,7 +321,7 @@ ApplicationWindow {
                     Component.onCompleted: if (visible) forceActiveFocus()
                     Keys.onPressed: event => {
                         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                            if (currentIndex >= 0) viewer.activateBrowseEntry(currentIndex)
+                            if (currentIndex >= 0 && currentIndex < model.length) openEntry(model[currentIndex])
                             event.accepted = true
                         } else if (event.key === Qt.Key_Backspace) {
                             viewer.browseUp()
@@ -315,13 +357,14 @@ ApplicationWindow {
                                 id: browseMouse; anchors.fill: parent; hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: { browser.currentIndex = index; browser.forceActiveFocus() }
-                                onDoubleClicked: viewer.activateBrowseEntry(index)
+                                onDoubleClicked: browser.openEntry(modelData)
                             }
                         }
                     }
                     Text {
                         anchors.centerIn: parent; visible: browser.count === 0
-                        text: "No folders or images here"; color: theme.muted; font.pixelSize: 18
+                        text: viewer.browseLoading ? "Scanning folder…" : (browseFilter.text.trim() ? "No matching files or folders" : "No folders or images here")
+                        color: theme.muted; font.pixelSize: 18
                     }
                 }
                 Flickable {
@@ -357,9 +400,10 @@ ApplicationWindow {
                         retainWhileLoading: true
                         property size displayedSize: Qt.size(0, 0)
                         onStatusChanged: {
-                            if (status === Image.Ready)
+                            if (status === Image.Ready) {
                                 displayedSize = sourceSize
-                            else if (status === Image.Null)
+                                neighborDelay.restart()
+                            } else if (status === Image.Null)
                                 displayedSize = Qt.size(0, 0)
                             if (status === Image.Ready || status === Image.Error)
                                 root.filmstripReady = true
@@ -379,12 +423,19 @@ ApplicationWindow {
                         Behavior on width { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                         Behavior on height { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                     }
+                    Image {
+                        id: neighborImage
+                        visible: false
+                        asynchronous: true
+                        cache: true
+                        autoTransform: true
+                    }
                     AnimatedImage {
                         id: gifImage
-                        source: !viewer.browseMode && root.gifSelected && !viewer.dirty
+                        source: root.gifSelected && !viewer.dirty
                                 && imageItem.status === Image.Ready ? viewer.currentUrl : ""
                         visible: status === Image.Ready && !root.cropMode && !root.colorAdjusting
-                        paused: root.gifPaused || !visible
+                        paused: root.gifPaused || viewer.browseMode || !visible
                         onSourceChanged: playing = true
                         cache: false
                         x: imageItem.x; y: imageItem.y
@@ -728,7 +779,7 @@ ApplicationWindow {
             ListView {
                 anchors.fill: parent; anchors.margins: 8; orientation: ListView.Horizontal
                 spacing: 8; clip: true
-                model: parent.visible && root.filmstripReady ? viewer.files : []
+                model: viewer.thumbnailsVisible && root.filmstripReady ? viewer.files : []
                 currentIndex: viewer.currentIndex
                 onCurrentIndexChanged: positionViewAtIndex(currentIndex, ListView.Contain)
                 delegate: Rectangle {

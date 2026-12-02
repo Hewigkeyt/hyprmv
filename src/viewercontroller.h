@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QDateTime>
 #include <QStringList>
 #include <QVariantList>
 #include <QImage>
@@ -26,8 +27,9 @@ class ViewerController final : public QObject
     Q_PROPERTY(int imageWidth READ imageWidth NOTIFY editStateChanged)
     Q_PROPERTY(int imageHeight READ imageHeight NOTIFY editStateChanged)
     Q_PROPERTY(bool browseMode READ browseMode NOTIFY browseChanged)
+    Q_PROPERTY(bool browseLoading READ browseLoading NOTIFY browseChanged)
     Q_PROPERTY(QString browsePath READ browsePath NOTIFY browseChanged)
-    Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseChanged)
+    Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseEntriesChanged)
     Q_PROPERTY(bool browseHasImages READ browseHasImages NOTIFY browseChanged)
     Q_PROPERTY(QString themeName READ themeName WRITE setThemeName NOTIFY appearanceChanged)
     Q_PROPERTY(double windowOpacity READ windowOpacity WRITE setWindowOpacity NOTIFY appearanceChanged)
@@ -56,6 +58,7 @@ public:
     int imageWidth() const;
     int imageHeight() const;
     bool browseMode() const { return m_browseMode; }
+    bool browseLoading() const { return m_browseLoading && m_browseMode; }
     QString browsePath() const { return m_browsePath; }
     QVariantList browseEntries() const { return m_browseEntries; }
     bool browseHasImages() const { return m_browseHasImages; }
@@ -91,9 +94,11 @@ public:
     Q_INVOKABLE bool moveToTrash();
     Q_INVOKABLE void revealInHyprfm();
     Q_INVOKABLE QString thumbnailUrl(int index) const;
+    Q_INVOKABLE QString nextPreloadUrl() const;
     Q_INVOKABLE void openBrowse(const QString &path = {});
     Q_INVOKABLE void browseUp();
     Q_INVOKABLE void activateBrowseEntry(int index);
+    Q_INVOKABLE void openBrowseImage(const QString &path);
     Q_INVOKABLE void viewBrowseFolder();
     Q_INVOKABLE void returnToBrowse();
 
@@ -105,6 +110,7 @@ signals:
     void transformChanged();
     void editStateChanged();
     void browseChanged();
+    void browseEntriesChanged();
     void imageCollectionOpening();
     void appearanceChanged();
     void metadataChanged();
@@ -140,7 +146,9 @@ private:
     int m_previewRevision = 0;
     bool m_dirty = false;
     bool m_browseMode = false;
+    bool m_browseLoading = false;
     QString m_browsePath;
+    QDateTime m_browseModified;
     QVariantList m_browseEntries;
     bool m_browseHasImages = false;
     QString m_themeName;

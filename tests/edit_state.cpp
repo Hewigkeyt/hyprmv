@@ -66,5 +66,26 @@ int main(int argc, char **argv)
     if (!savedSuccessfully || viewer.saving()) return 18;
     const QImage saved(output);
     if (saved.size() != QSize(4, 8) || saved.pixelColor(0, 0) != QColor(Qt::blue)) return 16;
+    QEventLoop browseLoop;
+    QObject::connect(&viewer, &ViewerController::browseEntriesChanged, &browseLoop, [&] {
+        if (!viewer.browseLoading()) browseLoop.quit();
+    });
+    viewer.returnToBrowse();
+    QTimer::singleShot(5000, &browseLoop, &QEventLoop::quit);
+    if (viewer.browseLoading()) browseLoop.exec();
+    if (viewer.browseLoading() || !viewer.browseHasImages()) return 19;
+    viewer.viewBrowseFolder();
+    const auto selectedUrl = viewer.currentUrl();
+    viewer.returnToBrowse();
+    if (viewer.browseLoading()) return 20;
+    viewer.viewBrowseFolder();
+    if (viewer.browseMode() || viewer.currentPath() != output || viewer.currentUrl() != selectedUrl) return 21;
+    int collectionResets = 0;
+    int modelChanges = 0;
+    QObject::connect(&viewer, &ViewerController::imageCollectionOpening, [&] { ++collectionResets; });
+    QObject::connect(&viewer, &ViewerController::filesChanged, [&] { ++modelChanges; });
+    viewer.returnToBrowse();
+    viewer.openBrowseImage(second);
+    if (viewer.browseMode() || viewer.currentPath() != second || collectionResets || modelChanges) return 22;
     return 0;
 }
